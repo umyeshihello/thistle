@@ -305,34 +305,41 @@ fn add_with_imports(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex;
 
+    /// Paths with headers and contents.
+    type Files = &'static [(&'static str, &'static str, &'static str)];
+
     /// A server with fixed files that remembers what was requested.
-    fn serve(files: &'static [(&'static str, &'static str, &'static str)]) -> (Url, Arc<Mutex<Vec<String>>>) {
+    fn serve(files: Files) -> (Url, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let requests = log.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = BufReader::new(stream.unwrap());
-                let mut lines = stream.by_ref().lines().map(Result::unwrap).take_while(|l| !l.is_empty());
-                // Spare connections are closed without a request.
-                let Some(line) = lines.next() else { continue };
-                let path = line.split(' ').nth(1).unwrap().to_string();
-                lines.for_each(drop);
-                // Before the answer, after which the test can look at it.
-                requests.lock().unwrap().push(path.clone());
-                let (status, headers, body) = match files.iter().find(|f| f.0 == path) {
-                    Some((_, headers, body)) => ("200 OK", *headers, *body),
-                    None => ("404 Not Found", "Content-Type: text/css", "p{color:red}"),
-                };
-                let head = format!("HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}", body.len());
-                write!(stream.get_mut(), "{head}\r\nConnection: close\r\n\r\n{body}").unwrap();
+                let requests = requests.clone();
+                // One thread for each, as spare connections can stay silent.
+                std::thread::spawn(move || answer(BufReader::new(stream.unwrap()), files, &requests));
             }
         });
         (url, log)
+    }
+
+    fn answer(mut stream: BufReader<TcpStream>, files: Files, requests: &Mutex<Vec<String>>) {
+        let mut lines = stream.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty());
+        let Some(line) = lines.next() else { return };
+        let path = line.split(' ').nth(1).unwrap().to_string();
+        lines.for_each(drop);
+        // Before the answer, after which the test can look at it.
+        requests.lock().unwrap().push(path.clone());
+        let (status, headers, body) = match files.iter().find(|f| f.0 == path) {
+            Some((_, headers, body)) => ("200 OK", *headers, *body),
+            None => ("404 Not Found", "Content-Type: text/css", "p{color:red}"),
+        };
+        let head = format!("HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}", body.len());
+        write!(stream.get_mut(), "{head}\r\nConnection: close\r\n\r\n{body}").unwrap();
     }
 
     #[test]
