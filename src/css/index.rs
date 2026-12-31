@@ -53,22 +53,40 @@ impl<'a> Key<'a> {
 
 /// Rules by the hash of one key that each needs an element to have. Looking up
 /// all keys of an element finds every rule that can match it.
-#[derive(Default)]
-pub struct Index(Vec<(u32, u32)>);
+pub struct Index {
+    /// Hashes and numbers of rules, sorted.
+    entries: Vec<(u32, u32)>,
+    /// Where the entries start whose hashes have the same highest bits, and
+    /// where the last ones end.
+    starts: Vec<u32>,
+    /// How far to shift a hash to get an index into `starts`.
+    shift: u32,
+}
 
 impl Index {
     /// Expects the selectors with the numbers of their rules.
     pub fn new<'a>(selectors: impl Iterator<Item = (u32, &'a Selector)>) -> Index {
         let mut entries: Vec<_> = selectors.map(|(number, s)| (Key::of(s).hash(), number)).collect();
         entries.sort_unstable();
-        Index(entries)
+        // About one entry for each start.
+        let bits = entries.len().next_power_of_two().ilog2().clamp(1, 20);
+        let shift = 32 - bits;
+        let mut starts = vec![0; (1 << bits) + 1];
+        for (hash, _) in &entries {
+            starts[(hash >> shift) as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        Index { entries, starts, shift }
     }
 
     /// The numbers of the rules filed under a key.
     pub fn candidates(&self, key: Key) -> impl Iterator<Item = u32> + '_ {
         let hash = key.hash();
-        let start = self.0.partition_point(|(h, _)| *h < hash);
-        self.0[start..].iter().take_while(move |(h, _)| *h == hash).map(|(_, number)| *number)
+        let bucket = (hash >> self.shift) as usize;
+        let range = self.starts[bucket] as usize..self.starts[bucket + 1] as usize;
+        self.entries[range].iter().filter(move |(h, _)| *h == hash).map(|(_, number)| *number)
     }
 }
 
@@ -114,9 +132,16 @@ impl Filter {
         }
     }
 
+    fn has(&self, hash: u32) -> bool {
+        Filter::bits(hash).iter().all(|(word, bit)| self.0[*word] & bit != 0)
+    }
+
+    pub fn may_have(&self, key: Key) -> bool {
+        self.has(key.hash())
+    }
+
     pub fn may_match(&self, ancestors: &Ancestors) -> bool {
-        let has = |hash: u32| Filter::bits(hash).iter().all(|(word, bit)| self.0[*word] & bit != 0);
-        ancestors.0.iter().all(|hash| *hash == 0 || has(*hash))
+        ancestors.0.iter().all(|hash| *hash == 0 || self.has(*hash))
     }
 }
 
@@ -136,6 +161,8 @@ mod tests {
         assert_eq!(find(Key::Attr("c")), [4]);
         assert_eq!(find(Key::Tag("html")), [5]);
         assert!(find(Key::Id("a")).is_empty());
+        let index = Index::new(std::iter::empty());
+        assert_eq!(index.candidates(Key::Any).count() + index.candidates(Key::Tag("b")).count(), 0);
     }
 
     #[test]

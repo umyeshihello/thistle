@@ -116,6 +116,12 @@ const PROPERTIES: &[&str] = &[
     "fill",
     "direction",
     "unicode-bidi",
+    "content",
+    "content",
+    "content",
+    "counter-reset",
+    "counter-increment",
+    "z-index",
     "margin-inline-start",
     "inset-inline",
 ];
@@ -183,6 +189,12 @@ const VALUES: &[&str] = &[
     "bottom",
     "rtl",
     "isolate",
+    "'x ' attr(class) '\\a é'",
+    "''",
+    "url(a.png) counter(a) open-quote",
+    "counters(a, '.', lower-roman)",
+    "a 3 b",
+    "-1",
     "bidi-override",
 ];
 
@@ -249,6 +261,9 @@ fn random_css(random: &mut Random) -> String {
             ":nth-child(2n)",
             ",",
             "::before",
+            "::before",
+            "::after",
+            " > :after",
         ]);
         css += "{";
         for _ in 0..random.below(6) {
@@ -272,11 +287,14 @@ fn random_pages() {
         let width = [1.0, 50.0, 400.0, 2000.0][random.below(4)];
         let start = Instant::now();
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let doc = parse(&html);
+            let mut doc = parse(&html);
             let sheets = [Sheet { rules: Arc::new(Stylesheet::parse(&css)), media: Vec::new() }];
             let window = Window { width, height: 300.0, scale: 1.5 };
             let mut images = Images::new(Url::parse("http://a/").unwrap());
-            let layout = Layout::new(&doc, &compute(&doc, &sheets, window), &mut fonts, &mut images, window);
+            let len = doc.len();
+            compute(&mut doc, &sheets, window);
+            let styles = compute(&mut doc, &sheets, window);
+            let layout = Layout::new(&doc, &styles, &mut fonts, &mut images, window);
             for item in &layout.items {
                 if let ItemKind::Image(index) = item.kind {
                     let tile = layout.images[index as usize].tile(item.rect, (30.0, 20.0));
@@ -291,6 +309,8 @@ fn random_pages() {
             if let Some(selection) = Selection::all(&layout) {
                 selection.text(&layout, &doc);
             }
+            doc.remove_generated();
+            assert_eq!(doc.len(), len);
         }));
         assert!(run.is_ok(), "seed {seed}\n{html}\n{css}");
         assert!(start.elapsed() < Duration::from_secs(2), "slow: seed {seed}\n{html}\n{css}");

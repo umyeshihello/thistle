@@ -168,7 +168,7 @@ impl Parser {
         }
         let tag = self.current_tag();
         // Whitespace that could not be displayed anyway.
-        let is_dropped = is_table_context(tag) || matches!(tag, "ul" | "ol" | "dl" | "select" | "html");
+        let is_dropped = is_table_context(tag) || matches!(tag, "select" | "html");
         if blank && is_dropped {
             return;
         }

@@ -4,6 +4,7 @@
 //! declaration ends at the next ";", an invalid rule at the end of its block,
 //! and the end of the file closes whatever is still open.
 
+use super::content::Piece;
 use super::font_face::FontFace;
 use super::index::Ancestors;
 use super::media::{MediaList, supports};
@@ -81,9 +82,25 @@ pub struct Stylesheet {
 }
 
 impl Stylesheet {
+    pub fn declarations_of(&self, rule: &Rule) -> &[Declaration] {
+        &self.declarations[rule.declarations.start as usize..rule.declarations.end as usize]
+    }
+
     /// Addresses in a style sheet are relative to its own.
     pub fn resolve_urls(&mut self, base: &Url) {
         for declaration in &mut self.declarations {
+            if let Declaration::Known { value: Value::Content(content), .. } = declaration
+                && content.iter().any(|piece| matches!(piece, Piece::Image(_)))
+            {
+                for piece in Arc::make_mut(content) {
+                    if let Piece::Image(url) = piece
+                        && !is_data_url(url)
+                        && let Ok(resolved) = base.join(url)
+                    {
+                        *url = resolved.to_string().into();
+                    }
+                }
+            }
             if let Declaration::Known { value: Value::Url(url), .. } = declaration
                 && !is_data_url(url)
                 && let Ok(resolved) = base.join(url)
@@ -236,6 +253,11 @@ pub fn parse_declarations(css: &str) -> Vec<Declaration> {
 }
 
 fn parse_declaration(name: &str, value: &str, out: &mut Vec<Declaration>) {
+    // A line break ends a string and makes it invalid, which would not be seen
+    // any more without the line break.
+    if value.contains(['"', '\'']) && Tokenizer::new(value).any_bad() {
+        return;
+    }
     let (value, important) = split_important(value.trim());
     if name.starts_with("--") {
         out.push(Declaration::Custom { name: name.into(), value: value.into(), important });
@@ -308,7 +330,7 @@ mod tests {
             ("a{color:red;&:hover{width:1px}b:hover{width:1px}height:1px}", &["a: Color Height"]),
             ("a{width:(;height:1px;)} b{color:red}", &["b: Color"]),
             ("a{color:red", &["a: Color"]),
-            ("a{color:red;content:'x", &["a: Color"]),
+            ("a{color:red;content:'x", &["a: Color Content"]),
             ("a{content:'x\n;color:red}", &["a: Color"]),
             ("a[{color:red} b{color:red}", &[]),
             ("a:nope,b{color:red} c{color:red}", &["c: Color"]),
@@ -317,7 +339,7 @@ mod tests {
             ("@nope x{a{color:red}} @nope; b{color:red}", &["b: Color"]),
             ("@media print{a{color:red}", &["a: Color"]),
             ("a{color:red/*} b{color:blue}*/;width:1px}", &["a: Color Width"]),
-            ("a{}b{unknown:1}c::before{color:red}", &[]),
+            ("a{}b{unknown:1}c::before{color:red}", &["c: Color"]),
             ("a", &[]),
             ("a{", &[]),
             ("@media", &[]),

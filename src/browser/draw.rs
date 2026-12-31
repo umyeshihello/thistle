@@ -154,7 +154,7 @@ fn draw_item(
         ItemKind::Text { text, size, color, face, rtl, underline, strike } => {
             let baseline = rect.y + ASCENT * size;
             match text {
-                Text::Document(span) => {
+                Text::Document(span) | Text::Generated(span) => {
                     let run = bidi::run(&page.doc, item.node, span, face, size, rtl);
                     canvas.run(fonts, (rect.x, baseline), color, run);
                 }

@@ -2,6 +2,7 @@
 
 use super::calc::{Calc, calc, is_calc, length};
 use super::color;
+use super::content::{Content, Counts};
 use super::font_face::Families;
 use super::tokenizer::{Token, Tokenizer};
 use crate::canvas::Color;
@@ -106,7 +107,9 @@ named! {
         BorderStartColor "border-inline-start-color", BorderEndColor "border-inline-end-color",
         InsetStart "inset-inline-start", InsetEnd "inset-inline-end",
         Direction "direction", UnicodeBidi "unicode-bidi",
-        TranslateX "-thistle-translate-x", TranslateY "-thistle-translate-y",
+        Content "content", CounterReset "counter-reset", CounterIncrement "counter-increment", CounterSet "counter-set",
+        TranslateX "-thistle-translate-x", TranslateY "-thistle-translate-y", Scale "-thistle-scale",
+        ZIndex "z-index",
         BorderCollapse "border-collapse", BorderSpacing "border-spacing",
         FlexDirection "flex-direction", FlexWrap "flex-wrap",
         FlexGrow "flex-grow", FlexShrink "flex-shrink", FlexBasis "flex-basis",
@@ -139,6 +142,8 @@ pub enum Value {
     /// In a thin pointer, because it would make all other values larger too.
     Url(Arc<String>),
     Families(Arc<Families>),
+    Content(Arc<Content>),
+    Counts(Arc<Counts>),
 }
 
 // What a property accepts besides its keywords.
@@ -261,6 +266,8 @@ impl Property {
                 (&[K::Auto], SIZE | NEGATIVE)
             }
             TranslateX | TranslateY => (&[], SIZE | NEGATIVE),
+            Scale => (&[], NUMBER),
+            ZIndex => (&[K::Auto], NUMBER | NEGATIVE),
             PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => (&[], SIZE),
             BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
                 (&[K::Thin, K::Medium, K::Thick], LENGTH)
@@ -311,6 +318,8 @@ impl Property {
                 0,
             ),
             RowGap | ColumnGap => (&[K::Normal], SIZE),
+            Content => (&[K::Normal, K::None], 0),
+            CounterReset | CounterIncrement | CounterSet => (&[K::None], 0),
             Direction => (&[K::Ltr, K::Rtl], 0),
             UnicodeBidi => (&[K::Normal, K::Embed, K::Isolate, K::BidiOverride, K::IsolateOverride, K::Plaintext], 0),
             // Replaced by the physical ones above.

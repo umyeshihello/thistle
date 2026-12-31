@@ -85,7 +85,10 @@ impl Images {
         let known = self.by_node.get(&id).copied();
         let image = known.unwrap_or_else(|| {
             let image = source::choose(doc, id, window).and_then(|url| self.for_url(&url));
-            self.by_node.insert(id, image);
+            // Numbers of generated nodes are used again for others.
+            if !doc.is_generated(id) {
+                self.by_node.insert(id, image);
+            }
             image
         })?;
         (!matches!(self.entries[image as usize].state, State::Failed)).then_some(image)

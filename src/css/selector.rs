@@ -34,7 +34,10 @@ pub enum Part {
     Checked,
     Disabled,
     Enabled,
-    /// States that never apply here, such as `:hover` or `::before`.
+    /// `::before` or `::after`. Moved to `Selector::pseudo` if it is where it
+    /// belongs, and never matches otherwise.
+    Pseudo(Pseudo),
+    /// States that never apply here, such as `:hover` or `::selection`.
     Never,
     // Combinators.
     Descendant,
@@ -61,12 +64,21 @@ pub enum AttrTest {
     Contains(Box<str>),
 }
 
+/// A box that style sheets add inside of an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pseudo {
+    Before,
+    After,
+}
+
 /// The parts are stored from right to left, in the order they are matched.
 #[derive(Debug, PartialEq)]
 pub struct Selector {
     pub parts: Box<[Part]>,
     /// Ids, classes and types, in 10 bits each.
     pub specificity: u32,
+    /// Set if this is about a box inside of the element that matches.
+    pub pseudo: Option<Pseudo>,
 }
 
 /// Parses a comma-separated list. One invalid selector invalidates them all.
@@ -149,6 +161,15 @@ fn parse_one(css: &str, depth: usize) -> Option<Selector> {
     if combinator.is_some_and(|c| c != Part::Descendant) || compounds.last()?.1.is_empty() {
         return None;
     }
+    // It has to be the very last thing, and is not allowed inside of `:is()`.
+    let last = &mut compounds.last_mut()?.1;
+    let pseudo = match last.last() {
+        Some(Part::Pseudo(pseudo)) if depth == 0 => Some(*pseudo),
+        _ => None,
+    };
+    if pseudo.is_some() {
+        last.pop();
+    }
     let mut parts = Vec::new();
     for (combinator, compound) in compounds.into_iter().rev() {
         // "*" matches everything, so it needs no part of its own.
@@ -156,7 +177,7 @@ fn parse_one(css: &str, depth: usize) -> Option<Selector> {
         parts.extend(combinator);
     }
     let [ids, classes, types] = specificity.map(|n| n.min(1023));
-    Some(Selector { parts: parts.into(), specificity: ids << 20 | classes << 10 | types })
+    Some(Selector { parts: parts.into(), specificity: ids << 20 | classes << 10 | types, pseudo })
 }
 
 /// Parses what is between the brackets of an attribute selector.
@@ -237,12 +258,20 @@ fn parse_pseudo(tokens: &mut Tokenizer, specificity: &mut [u32; 3], depth: usize
     let Token::Ident(name) = token else { return None };
     let name = name.to_ascii_lowercase();
     let is_vendor = name.starts_with("-webkit-");
+    let pseudo = match name.as_str() {
+        "before" => Some(Pseudo::Before),
+        "after" => Some(Pseudo::After),
+        _ => None,
+    };
+    // Old style sheets only have one colon.
+    if let Some(pseudo) = pseudo {
+        specificity[2] += 1;
+        return Some(Part::Pseudo(pseudo));
+    }
     if is_element {
         let known = matches!(
             name.as_str(),
-            "before"
-                | "after"
-                | "first-line"
+            "first-line"
                 | "first-letter"
                 | "selection"
                 | "placeholder"
@@ -267,11 +296,11 @@ fn parse_pseudo(tokens: &mut Tokenizer, specificity: &mut [u32; 3], depth: usize
         "last-of-type" => nth(0, 1, true, true),
         "only-child" => Part::Not([only_of(false)].into()),
         "only-of-type" => Part::Not([only_of(true)].into()),
-        "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited" | "target" | "before" | "after"
-        | "first-line" | "first-letter" | "required" | "optional" | "valid" | "invalid" | "user-valid"
-        | "user-invalid" | "in-range" | "out-of-range" | "read-only" | "read-write" | "placeholder-shown"
-        | "default" | "indeterminate" | "autofill" | "fullscreen" | "modal" | "popover-open" | "open" | "defined"
-        | "playing" | "paused" | "scope" | "host" => Part::Never,
+        "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited" | "target" | "first-line"
+        | "first-letter" | "required" | "optional" | "valid" | "invalid" | "user-valid" | "user-invalid"
+        | "in-range" | "out-of-range" | "read-only" | "read-write" | "placeholder-shown" | "default"
+        | "indeterminate" | "autofill" | "fullscreen" | "modal" | "popover-open" | "open" | "defined" | "playing"
+        | "paused" | "scope" | "host" => Part::Never,
         _ if is_vendor => Part::Never,
         _ => return None,
     })
@@ -283,8 +312,9 @@ fn only_of(of_type: bool) -> Selector {
         // At least the second from this side.
         parts: [Part::Nth { a: 1, b: 2, from_end, of_type }].into(),
         specificity: 0,
+        pseudo: None,
     };
-    Selector { parts: [Part::Is([second(false), second(true)].into())].into(), specificity: 0 }
+    Selector { parts: [Part::Is([second(false), second(true)].into())].into(), specificity: 0, pseudo: None }
 }
 
 /// Parses "odd", "even", "3" or "2n + 1".
@@ -495,7 +525,8 @@ mod tests {
             ("a:only-child", "d"),
             ("li:not(:first-child, #j)", "h i"),
             (":is(ul, div) > :where(p):empty", "e"),
-            ("p:hover, a::before, a:link", "d"),
+            ("p:hover, a::selection, a:link", "d"),
+            (":is(a::before), a::before:hover, a::before b", ""),
             ("*#e", "e"),
             ("UL", "f"),
             (":root > body > ul", "f"),
@@ -535,6 +566,19 @@ mod tests {
         assert!(of("#a") > of(".a.b.c") && of(".a") > of("ul li a") && of("a") > of("*"));
         assert_eq!(of(":where(#a) p"), of("p"));
         assert_eq!(of(":not(#a, b) p"), of("#a p"));
+    }
+
+    #[test]
+    fn pseudo_elements() {
+        let one = |s| parse_list(s).unwrap().remove(0);
+        assert_eq!(one("a::before").pseudo, Some(Pseudo::Before));
+        assert_eq!(
+            (one("a b > .c:AFTER").pseudo, one("a b > .c:AFTER").parts),
+            (Some(Pseudo::After), one("a b > .c").parts)
+        );
+        assert!(one("::after").parts.is_empty());
+        assert_eq!((one("a").pseudo, one("a::before b").pseudo), (None, None));
+        assert!(one("a::before").specificity > one("a").specificity);
     }
 
     #[test]

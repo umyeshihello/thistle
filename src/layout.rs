@@ -32,6 +32,8 @@ pub struct Item {
     pub gap: Gap,
     /// 0, or 1 more than an index into `Layout::clips`.
     clip: u16,
+    /// Whether it goes below everything else.
+    behind: bool,
 }
 
 /// What copied text has between two items.
@@ -69,6 +71,8 @@ pub enum ItemKind {
 #[derive(Clone, Copy)]
 pub enum Text {
     Document(Span),
+    /// Like `Document`, but from a style sheet, so it cannot be selected.
+    Generated(Span),
     Static(&'static str),
     /// The marker of a numbered list item.
     Number(i32),
@@ -182,6 +186,23 @@ impl Layouter<'_> {
         };
         out.items.retain(|item| !is_background(item));
 
+        // Keeps the order otherwise.
+        if out.items.iter().any(|item| item.behind) {
+            out.items.sort_by_key(|item| !item.behind);
+        }
+        for item in &mut out.items {
+            // Generated nodes are only known in here.
+            while self.doc.is_generated(item.node) {
+                item.node = self.doc.parent(item.node).unwrap_or(ROOT);
+            }
+            if let ItemKind::Text { text, .. } = &mut item.kind
+                && let Text::Document(span) = *text
+                && self.doc.is_generated_text(span)
+            {
+                *text = Text::Generated(span);
+            }
+        }
+
         // Text hidden for screen readers is clipped to almost nothing.
         let clips = std::mem::take(&mut out.clips);
         out.items.retain(|item| {
@@ -239,7 +260,7 @@ impl Layouter<'_> {
     }
 
     fn push(&mut self, rect: Rect, node: NodeId, kind: ItemKind, gap: Gap) {
-        self.out.items.push(Item { rect, node, kind, gap, clip: 0 });
+        self.out.items.push(Item { rect, node, kind, gap, clip: 0, behind: false });
     }
 }
 

@@ -240,6 +240,9 @@ impl Layouter<'_> {
         let inner = self.overlays.split_off(from.overlays);
         self.overlays.extend(self.out.items.drain(from.items..));
         self.overlays.extend(inner);
+        if style.behind {
+            self.overlays[from.overlays..].iter_mut().for_each(|item| item.behind = true);
+        }
         // The rest depends on the height of the container, which may only be
         // known at its end.
         let offset = match (top, style.inset[2]) {

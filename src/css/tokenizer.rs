@@ -56,6 +56,11 @@ impl<'a> Tokenizer<'a> {
         Tokenizer { rest: css }
     }
 
+    /// Whether there is a broken string or `url()`.
+    pub fn any_bad(mut self) -> bool {
+        self.any(|token| token == Token::Bad)
+    }
+
     fn take(&mut self, n: usize) -> &'a str {
         let (taken, rest) = self.rest.split_at(n);
         self.rest = rest;

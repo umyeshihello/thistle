@@ -2,7 +2,7 @@
 //! resolved to device pixels and keywords turned into types.
 
 use crate::canvas::{Color, TRANSPARENT};
-use crate::css::{Families, Keyword, Property, Sum, Unit, Value};
+use crate::css::{Content, Counts, Families, Keyword, Property, Sum, Unit, Value};
 use crate::font::{ASCENT, Base, DESCENT, Face};
 use std::sync::Arc;
 
@@ -173,7 +173,16 @@ pub struct Style {
     pub raise: f32,
     /// Because of `opacity: 0` here or further up.
     pub transparent: bool,
+    /// Because of `transform: scale(0)` here or further up.
+    pub flat: bool,
+    /// Whether `z-index` puts it below the rest of the page.
+    pub behind: bool,
 
+    /// What is in a `::before` or `::after`, which only exist if it is set.
+    pub content: Option<Arc<Content>>,
+    pub counter_reset: Option<Arc<Counts>>,
+    pub counter_increment: Option<Arc<Counts>>,
+    pub counter_set: Option<Arc<Counts>>,
     pub embedding: Embedding,
     pub display: Display,
     pub position: Position,
@@ -273,6 +282,12 @@ impl Style {
             strike: false,
             raise: 0.0,
             transparent: false,
+            flat: false,
+            behind: false,
+            content: None,
+            counter_reset: None,
+            counter_increment: None,
+            counter_set: None,
             embedding: Embedding::None,
             display: Display::Inline,
             position: Position::Static,
@@ -343,6 +358,7 @@ impl Style {
             strike: self.strike,
             raise: if self.display == Display::Inline { self.raise } else { 0.0 },
             transparent: self.transparent,
+            flat: self.flat,
             ..initial
         }
     }
@@ -370,7 +386,7 @@ impl Style {
     }
 
     pub fn is_hidden(&self) -> bool {
-        !self.visible || self.transparent
+        !self.visible || self.transparent || self.flat
     }
 
     pub fn is_out_of_flow(&self) -> bool {
@@ -552,6 +568,10 @@ impl Style {
                 }
             }
             P::Direction => self.rtl = keyword == Some(K::Rtl),
+            P::Content => self.content = if let Value::Content(content) = value { Some(content.clone()) } else { None },
+            P::CounterReset => self.counter_reset = counts(value),
+            P::CounterIncrement => self.counter_increment = counts(value),
+            P::CounterSet => self.counter_set = counts(value),
             P::UnicodeBidi => {
                 self.embedding = match keyword {
                     Some(K::Embed) => Embedding::Embed,
@@ -625,6 +645,8 @@ impl Style {
                 self.border_color[side(P::BorderTopColor)] = color;
             }
             P::Top | P::Right | P::Bottom | P::Left => self.inset[side(P::Top)] = length,
+            P::Scale => self.flat = parent.flat || number == Some(0.0),
+            P::ZIndex => self.behind = number.is_some_and(|n| n < 0.0),
             P::TranslateX => self.translate.0 = length.unwrap_or_default(),
             P::TranslateY => self.translate.1 = length.unwrap_or_default(),
             P::BorderCollapse => self.collapse_borders = keyword == Some(K::Collapse),
@@ -705,6 +727,10 @@ impl Style {
             P::FontFamily => (self.mono, self.families) = (from.mono, from.families.clone()),
             P::Direction => self.rtl = from.rtl,
             P::UnicodeBidi => self.embedding = from.embedding,
+            P::Content => self.content = from.content.clone(),
+            P::CounterReset => self.counter_reset = from.counter_reset.clone(),
+            P::CounterIncrement => self.counter_increment = from.counter_increment.clone(),
+            P::CounterSet => self.counter_set = from.counter_set.clone(),
             P::LineHeight => self.line_height = from.line_height,
             P::TextAlign => self.align = from.align,
             P::TextDecoration => (self.underline, self.strike) = (from.underline, from.strike),
@@ -739,6 +765,8 @@ impl Style {
                 self.border_color[side(P::BorderTopColor)] = from.border_color[side(P::BorderTopColor)];
             }
             P::Top | P::Right | P::Bottom | P::Left => self.inset[side(P::Top)] = from.inset[side(P::Top)],
+            P::Scale => self.flat |= from.flat,
+            P::ZIndex => self.behind = from.behind,
             P::TranslateX => self.translate.0 = from.translate.0,
             P::TranslateY => self.translate.1 = from.translate.1,
             P::BorderCollapse => self.collapse_borders = from.collapse_borders,
@@ -768,6 +796,10 @@ impl Style {
             | P::BorderEndColor => {}
         }
     }
+}
+
+fn counts(value: &Value) -> Option<Arc<Counts>> {
+    if let Value::Counts(counts) = value { Some(counts.clone()) } else { None }
 }
 
 pub fn resolve(value: &Value, em: f32, units: &Units) -> Option<Length> {

@@ -6,10 +6,10 @@ use crate::url::Url;
 use std::sync::Arc;
 
 fn layout(html: &str, css: &str, width: f32) -> (Document, Layout) {
-    let doc = parse(html);
+    let mut doc = parse(html);
     let sheet = Sheet { rules: Arc::new(Stylesheet::parse(css)), media: Vec::new() };
     let window = Window { width, height: 500.0, scale: 1.0 };
-    let styles = compute(&doc, &[sheet], window);
+    let styles = compute(&mut doc, &[sheet], window);
     let mut images = Images::new(Url::parse("http://a/").unwrap());
     let layout = Layout::new(&doc, &styles, &mut Fonts::default(), &mut images, window);
     (doc, layout)
@@ -23,7 +23,9 @@ fn styled(html: &str, css: &str, width: f32) -> Vec<String> {
         let Rect { x, y, w, h } = item.rect;
         let [x, y, w, h] = [x, y, w, h].map(|n| n.round() as i32);
         match item.kind {
-            ItemKind::Text { text: Text::Document(span), .. } => format!("{}@{x},{y}", doc.str(span)),
+            ItemKind::Text { text: Text::Document(span) | Text::Generated(span), .. } => {
+                format!("{}@{x},{y}", doc.str(span))
+            }
             ItemKind::Text { text: Text::Static(text), .. } => format!("{text}@{x},{y}"),
             ItemKind::Text { text: Text::Number(n), .. } => format!("{n}.@{x},{y}"),
             ItemKind::Control(control) => format!("{control:?}@{x},{y}"),
@@ -402,4 +404,78 @@ fn boxes_from_right_to_left() {
     assert!(left(&cells[0]) >= 340 && left(&cells[1]) < left(&cells[0]), "{cells:?}");
     let items = plain("<ol><li>x", "body{direction:rtl} ol{margin:0;padding:0 30px}");
     assert!(left(&items[0]) > 370, "the number is on the right: {items:?}");
+}
+
+#[test]
+fn inline_list_items_are_separate_words() {
+    let html = "<ul><li>aaa</li>\n<li>bbb</li>\n<li>ccc</li></ul>";
+    let css = "ul{padding:0;margin:0} li{display:inline}";
+    assert_eq!(plain(html, css), ["aaa@0,0", "bbb@35,0", "ccc@70,0"]);
+    // They wrap, so a table around them can have the width it asks for.
+    let table = format!("<table><tr><td>{html}</table>");
+    let items = plain(&table, &format!("{css} table{{width:80px;border:1px solid}}"));
+    assert!(items[0].contains(",82,") && items.last().unwrap().starts_with("ccc"), "{items:?}");
+    // Between blocks, it makes no difference.
+    assert_eq!(plain(html, "ul{list-style:none;margin:0}"), ["aaa@40,0", "bbb@40,20", "ccc@40,40"]);
+    assert_eq!(plain(html, "ul{display:flex;margin:0} li{display:block;width:50px}").len(), 3);
+}
+
+/// The texts from left to right and top to bottom, put together.
+fn joined(html: &str, css: &str) -> String {
+    plain(html, css).iter().map(|i| i.split('@').next().unwrap()).collect::<Vec<_>>().join("|")
+}
+
+#[test]
+fn generated_text() {
+    let css = r"li{display:inline} ul{padding:0} li::after{content:'\a0·';font-weight:bold} li:last-child:after{content:none}";
+    assert_eq!(joined("<ul><li>a</li>\n<li>b</li>\n<li>c</ul>", css), "a|\u{a0}·|b|\u{a0}·|c");
+    assert_eq!(joined("<p title='x  y'>b", "p::before{content:'a' attr(title) attr(no) ' '}"), "ax|y|b");
+    assert_eq!(joined("<p>a<q>b<q>c</q></q>", ""), "a|“|b|‘|c|’”".replace("’”", "’|”"));
+    assert_eq!(joined("<p>a", "p::before{content:'x';display:none} p::after{color:red}"), "a");
+    // They are inside of the element, but selectors do not see them.
+    let css = "p:empty::before{content:'x'} b:first-child::after{content:'y'} p b:last-child::before{content:'z'}";
+    assert_eq!(joined("<p></p><p><b>a</b></p>", css), "x|z|a|y");
+    // Images and form controls have no room for any.
+    assert_eq!(
+        joined("<p>a<br>b<svg><g></svg>", "*::before{content:'x'} html::before,body::before{content:none}"),
+        "x|a|b|image"
+    );
+}
+
+#[test]
+fn generated_boxes() {
+    let css = "p{position:relative;margin:0;height:30px} p::after{content:'';background:red;height:10px;";
+    let one = |more: &str| plain("<p>a", &format!("{css}{more}}}"));
+    assert_eq!(one("display:block"), ["a@0,0", "fill@0,20,400,10"]);
+    assert_eq!(one("position:absolute;left:5px;bottom:0;width:7px"), ["a@0,0", "fill@5,20,7,10"]);
+    assert_eq!(one("position:absolute;left:5px;bottom:0;width:7px;z-index:-1"), ["fill@5,20,7,10", "a@0,0"]);
+    assert_eq!(one("display:block;transform:scaleX(0)"), ["a@0,0"]);
+    assert_eq!(one("display:inline"), ["a@0,0"], "nothing to show");
+    let items = plain("<div>a</div>", "div{display:flex;justify-content:space-between} div::after{content:'b'}");
+    assert!(items[0] == "a@0,0" && items[1].starts_with("b@38"), "{items:?}");
+    // Clears floats.
+    let html = "<div><p>a</div>b";
+    let float = "p{float:left;margin:0;height:50px}";
+    assert_eq!(plain(html, float)[0], "b@11,0");
+    assert_eq!(plain(html, &format!("{float} div::after{{content:'';display:table;clear:both}}"))[0], "b@0,50");
+}
+
+#[test]
+fn counters() {
+    let css = "ol{counter-reset:i;list-style:none} li{counter-increment:i} li::before{content:counters(i,'.') ' '}";
+    let html = "<ol><li>a<ol><li>b<li>c</ol><li>d</ol><ol><li>e</ol>";
+    assert_eq!(joined(html, css), "1|a|1.1|b|1.2|c|2|d|1|e");
+    let css = "body{counter-reset:a 3} b{counter-increment:a -1 n} b::after{content:counter(a,upper-roman) counter(n) counter(no)}";
+    assert_eq!(joined("<b>x</b><i hidden><b></b></i><b>y</b>", css), "x|II10|y|I20");
+}
+
+#[test]
+fn generated_text_is_not_copied() {
+    let css = "li{display:inline} li::after{content:' ·'} p::before{content:'x'}";
+    let copy = |css| {
+        let (doc, layout) = layout("<ul><li>a</li>\n<li>b</li></ul><p>c", css, 300.0);
+        assert!(layout.items.iter().all(|i| !doc.is_generated(i.node)));
+        crate::selection::Selection::all(&layout).unwrap().text(&layout, &doc)
+    };
+    assert_eq!((copy(css), copy("li{display:inline}")), ("a b\nc".into(), "a b\nc".into()));
 }

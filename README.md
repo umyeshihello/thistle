@@ -45,7 +45,7 @@ for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
 | `html` | Tokenizer and tree builder, with the error recovery of the HTML standard |
 | `dom` | The document tree |
 | `css` | CSS parsing: syntax, selectors, properties, media queries |
-| `style` | The cascade: which rules apply to an element, and its resulting style. `ua.css` has the defaults. |
+| `style` | The cascade: which rules apply to an element, its resulting style, and the boxes of `::before` and `::after`. `ua.css` has the defaults. |
 | `layout` | Block, inline, float, flexbox, table, image and positioned layout, one file each |
 | `canvas`, `font` | Drawing pixels and text, joining letters, and the fonts of pages |
 | `bidi` | Text from right to left, alone or mixed with other text (UAX #9) |
@@ -101,8 +101,10 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weez
 - **Properties**: colours, fonts, text, backgrounds, borders, box sizes, lists,
   `display` (block, inline, flex, table), `float`, `position`, `overflow`,
   `visibility`, `opacity: 0`, and `translate`.
-- **Not supported yet**: grid, `::before` and `::after`, `:hover`, CSS animations,
-  gradients, `z-index`, rounded corners, shadows, sticky and fixed
+- `::before` and `::after` with text, `attr()`, counters, quotes and images. Their
+  text cannot be selected, as in other browsers.
+- **Not supported yet**: grid, `:hover`, CSS animations,
+  gradients, `z-index` (except below 0), rounded corners, shadows, sticky and fixed
   positioning (fixed elements scroll with the page), cascade layer order.
 
 ## Limitations

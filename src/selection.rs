@@ -139,10 +139,11 @@ mod tests {
     use crate::url::Url;
 
     fn page(html: &str, width: f32) -> (Document, Layout, Fonts) {
-        let (doc, mut fonts) = (parse(html), Fonts::default());
+        let (mut doc, mut fonts) = (parse(html), Fonts::default());
         let window = Window { width, height: 500.0, scale: 1.0 };
         let mut images = Images::new(Url::parse("http://a/").unwrap());
-        let layout = Layout::new(&doc, &compute(&doc, &[], window), &mut fonts, &mut images, window);
+        let styles = compute(&mut doc, &[], window);
+        let layout = Layout::new(&doc, &styles, &mut fonts, &mut images, window);
         (doc, layout, fonts)
     }
 

@@ -234,9 +234,9 @@ mod tests {
     use crate::style::{Sheet, Window, compute};
 
     fn svg(html: &str, css: &str) -> String {
-        let doc = parse(html);
+        let mut doc = parse(html);
         let sheet = Sheet { rules: Stylesheet::parse(css).into(), media: Vec::new() };
-        let styles = compute(&doc, &[sheet], Window { width: 100.0, height: 100.0, scale: 1.0 });
+        let styles = compute(&mut doc, &[sheet], Window { width: 100.0, height: 100.0, scale: 1.0 });
         let svg = serialize(&doc, &styles, &find_shapes(&doc), doc.find("svg").unwrap(), (4.0, 2.0));
         svg.split_once("height=\"2\"").unwrap().1.to_string()
     }

@@ -59,6 +59,15 @@ pub struct Document {
     /// Style sheets in document order. Loading the page takes them out.
     pub style_sources: Vec<StyleSource>,
     pub checked: HashMap<NodeId, bool>,
+    generated: Option<Generated>,
+}
+
+/// How much there was before the boxes of `::before` and `::after` were added.
+#[derive(Clone, Copy)]
+struct Generated {
+    nodes: usize,
+    text: usize,
+    attrs: usize,
 }
 
 impl Default for Document {
@@ -72,6 +81,7 @@ impl Default for Document {
             values: HashMap::new(),
             style_sources: Vec::new(),
             checked: HashMap::new(),
+            generated: None,
         };
         doc.add_node(Kind::Document);
         doc
@@ -256,6 +266,41 @@ impl Document {
         if let Kind::Element { attrs, .. } = &mut self.nodes[id as usize].kind {
             *attrs = Span { start, end };
         }
+    }
+
+    /// Everything added from here on goes away with `remove_generated`. Expects
+    /// how much there will be.
+    pub fn start_generated(&mut self, nodes: usize, text: usize) {
+        self.remove_generated();
+        self.generated = Some(Generated { nodes: self.nodes.len(), text: self.text.len(), attrs: self.attrs.len() });
+        self.nodes.reserve_exact(nodes);
+        self.text.reserve_exact(text);
+    }
+
+    /// Takes out what style sheets have added.
+    pub fn remove_generated(&mut self) {
+        let Some(old) = self.generated.take() else { return };
+        for id in old.nodes..self.nodes.len() {
+            if (self.nodes[id].parent as usize) < old.nodes {
+                self.detach(id as NodeId);
+            }
+        }
+        self.nodes.truncate(old.nodes);
+        self.text.truncate(old.text);
+        // Attributes that the user has changed since then come after them.
+        let is_used = |node: &Node| matches!(node.kind, Kind::Element { attrs, .. } if attrs.end as usize > old.attrs);
+        if !self.nodes.iter().any(is_used) {
+            self.attrs.truncate(old.attrs);
+        }
+    }
+
+    pub fn is_generated(&self, id: NodeId) -> bool {
+        self.generated.is_some_and(|old| id as usize >= old.nodes)
+    }
+
+    /// Whether a text comes from a style sheet.
+    pub fn is_generated_text(&self, span: Span) -> bool {
+        self.generated.is_some_and(|old| span.start as usize >= old.text)
     }
 
     /// Releases memory that was reserved for growing.

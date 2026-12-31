@@ -1,6 +1,7 @@
 //! Parsing whole declarations, most of which can set several properties.
 
 use super::background;
+use super::content;
 use super::font_face::Families;
 use super::property::{Keyword, Property, Unit, Value};
 use super::tokenizer::{Token, Tokenizer};
@@ -30,6 +31,10 @@ pub fn parse(name: &str, css: &str) -> Option<Longhands> {
         tokens.next_solid();
         let is_alone = tokens.next_solid().is_none();
         return is_alone.then(|| longhands.iter().map(|p| (*p, Value::Keyword(keyword))).collect());
+    }
+    let is_generated = matches!(name, "content" | "counter-reset" | "counter-increment" | "counter-set");
+    if is_generated && (is_none(css) || css.trim().eq_ignore_ascii_case("normal")) {
+        return Some(vec![(longhands[0], Value::Keyword(Keyword::None))]);
     }
     if let Some(parsed) = parse_special(name, css, longhands) {
         return parsed;
@@ -106,7 +111,8 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
         "flex" => &[FlexGrow, FlexShrink, FlexBasis],
         "flex-flow" => &[FlexDirection, FlexWrap],
         "gap" | "grid-gap" => &[RowGap, ColumnGap],
-        "transform" | "-webkit-transform" | "translate" => &[TranslateX, TranslateY],
+        "transform" | "-webkit-transform" => &[TranslateX, TranslateY, Scale],
+        "translate" => &[TranslateX, TranslateY],
         "list-style" => &[ListStyle],
         "mask" | "-webkit-mask" => &[
             MaskImage,
@@ -133,6 +139,10 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
     })
 }
 
+fn is_none(css: &str) -> bool {
+    css.trim().eq_ignore_ascii_case("none")
+}
+
 /// Values that need more than one parsed value per longhand. The outer `None`
 /// means that the general rules apply.
 fn parse_special(name: &str, css: &str, longhands: &[Property]) -> Option<Option<Longhands>> {
@@ -155,6 +165,11 @@ fn parse_special(name: &str, css: &str, longhands: &[Property]) -> Option<Option
         "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => background::placement(css, background::repeat),
         "font" => font(css),
         "font-family" => Some(vec![(Property::FontFamily, font_family(css)?)]),
+        "content" => Some(vec![(Property::Content, Value::Content(content::parse(css)?))]),
+        "counter-reset" | "counter-increment" | "counter-set" => {
+            let default = i32::from(name == "counter-increment");
+            Some(vec![(longhands[0], Value::Counts(content::parse_counts(css, default)?))])
+        }
         "flex" => flex(css),
         "flex-flow" => each_once(css, longhands),
         "transform" | "-webkit-transform" => transform(css),
@@ -321,10 +336,20 @@ fn flex(css: &str) -> Option<Longhands> {
 fn transform(css: &str) -> Option<Longhands> {
     let mut tokens = Tokenizer::new(css);
     let mut found = None;
+    let mut scale = 1.0;
     while let Some(token) = tokens.next_solid() {
         match token {
             Token::Function(name) => {
                 let arguments = tokens.take_block(')');
+                if name.to_ascii_lowercase().starts_with("scale") {
+                    // Only whether anything is left matters.
+                    let mut factors = Tokenizer::new(arguments);
+                    while let Some(factor) = factors.next_solid() {
+                        if matches!(factor, Token::Number(0.0) | Token::Percentage(0.0)) {
+                            scale = 0.0;
+                        }
+                    }
+                }
                 match name.to_ascii_lowercase().as_str() {
                     "translate" | "translatex" | "translate3d" => found = Some(translate(arguments, false)?),
                     "translatey" => found = Some(translate(arguments, true)?),
@@ -336,7 +361,9 @@ fn transform(css: &str) -> Option<Longhands> {
         }
     }
     let zero = || Value::Length(0.0, Unit::Px);
-    Some(found.unwrap_or_else(|| vec![(Property::TranslateX, zero()), (Property::TranslateY, zero())]))
+    let mut longhands = found.unwrap_or_else(|| vec![(Property::TranslateX, zero()), (Property::TranslateY, zero())]);
+    longhands.push((Property::Scale, Value::Number(scale)));
+    Some(longhands)
 }
 
 /// Parses one or two lengths. A single one is the vertical distance if `only_y`.
@@ -453,10 +480,13 @@ mod tests {
         let half = Value::Length(-50.0, Unit::Percent);
         assert_eq!(
             parse("transform", "rotate(45deg) translate(-50%, 1px)").unwrap(),
-            [(TranslateX, half), (TranslateY, px(1.0))]
+            [(TranslateX, half), (TranslateY, px(1.0)), (Scale, Value::Number(1.0))]
         );
         assert_eq!(parse("transform", "translateY(1px)").unwrap()[1].1, px(1.0));
         assert_eq!(parse("transform", "none").unwrap()[0].1, px(0.0));
+        assert_eq!(parse("transform", "scale(1, 0)").unwrap()[2].1, Value::Number(0.0));
+        assert_eq!(parse("content", "none").unwrap()[0].1, Value::Keyword(Keyword::None));
+        assert!(parse("content", "a").is_none() && parse("counter-reset", "none").is_some());
         assert_eq!(parse("list-style", "none inside").unwrap()[0].1, Value::Keyword(Keyword::None));
     }
 

@@ -27,12 +27,12 @@ fn main() {
 
     let loader = Arc::new(Loader::default());
     time("first load", || loader.load(request.clone()));
-    let page = time("second load", || loader.load(request));
+    let mut page = time("second load", || loader.load(request));
     let rules: usize = page.sheets.iter().map(|s| s.rules.rules.len()).sum();
     println!("{:>14}: {rules:7} rules in {} sheets", "CSS", page.sheets.len());
     let window = style::Window { width: 1000.0, height: 700.0, scale: 1.0 };
     let mut fonts = time("open fonts", Fonts::default);
-    let styles = time("styles", || style::compute(&page.doc, &page.sheets, window));
+    let styles = time("styles", || style::compute(&mut page.doc, &page.sheets, window));
     let mut images = Images::new(page.base());
     time("first layout", || Layout::new(&page.doc, &styles, &mut fonts, &mut images, window));
     let layout = time("second layout", || Layout::new(&page.doc, &styles, &mut fonts, &mut images, window));

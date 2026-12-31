@@ -2,12 +2,13 @@
 //! them in order (CSS Cascading and Inheritance Level 4).
 
 mod computed;
+mod generated;
 mod hints;
 mod variables;
 
 use crate::css::{
-    Declaration, Filter, FontFace, Index, Key, Keyword, Matcher, MediaList, Rule, Stylesheet, Value, Viewport,
-    longhands, parse_declarations, parse_value,
+    Declaration, Filter, FontFace, Index, Key, Keyword, Matcher, MediaList, Property, Pseudo, Rule, Stylesheet, Value,
+    Viewport, longhands, parse_declarations, parse_value,
 };
 use crate::dom::{Document, NodeId, ROOT};
 use crate::font::FontSet;
@@ -15,6 +16,7 @@ use computed::Units;
 pub use computed::{
     Align, Display, Distribute, Embedding, Fit, Length, LineHeight, Marker, Paint, Position, Side, Style, Vertical,
 };
+use generated::Generator;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -67,7 +69,10 @@ impl Styles {
     }
 }
 
-pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
+/// Also adds the boxes of `::before` and `::after` to the document, in place of
+/// those from the last time. Selectors do not see them.
+pub fn compute(doc: &mut Document, sheets: &[Sheet], window: Window) -> Styles {
+    doc.remove_generated();
     let root = Style::root(16.0 * window.scale);
     let units = Units::new(window);
     let viewport = window.viewport();
@@ -77,10 +82,12 @@ pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
     for sheet in sheets.iter().filter(|s| s.media.iter().all(|m| m.matches(viewport))) {
         add_rules(&mut rules, &mut faces, &sheet.rules, viewport);
     }
+    let tree = &*doc;
     let mut cascade = Cascade {
-        doc,
-        matcher: Matcher::new(doc),
+        doc: tree,
+        matcher: Matcher::new(tree),
         index: Index::new((0..).zip(rules.iter().map(|(rule, _)| &rule.selector))),
+        adds_content: rules.iter().map(|rule| adds_content(*rule)).collect(),
         rules,
         default_count,
         units,
@@ -90,19 +97,35 @@ pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
         known: HashMap::new(),
         ancestors: Vec::new(),
         matched: Vec::new(),
+        pseudo_rules: Default::default(),
     };
 
-    let mut by_node = vec![0; doc.len()];
-    for id in doc.descendants(ROOT) {
-        let parent = by_node[doc.parent(id).unwrap_or(ROOT) as usize];
+    let mut by_node = vec![0; tree.len()];
+    let mut generator = Generator::default();
+    for id in tree.descendants(ROOT) {
+        let parent = by_node[tree.parent(id).unwrap_or(ROOT) as usize];
         // Text looks like its parent, and nothing inside a hidden element shows.
-        let same = doc.tag(id).is_empty() || cascade.unique[parent as usize].display == Display::None;
-        by_node[id as usize] = if same { parent } else { cascade.element(id, parent) };
-        if doc.parent(id) == Some(ROOT) {
-            cascade.units.rem = cascade.unique[by_node[id as usize] as usize].size;
+        if tree.tag(id).is_empty() || cascade.unique[parent as usize].display == Display::None {
+            by_node[id as usize] = parent;
+            continue;
+        }
+        let index = cascade.element(id, parent);
+        by_node[id as usize] = index;
+        if tree.parent(id) == Some(ROOT) {
+            cascade.units.rem = cascade.unique[index as usize].size;
+        }
+        if cascade.unique[index as usize].display != Display::None {
+            let [before, after] = [Pseudo::Before, Pseudo::After].map(|pseudo| cascade.pseudo(id, index, pseudo));
+            generator.enter(tree, &cascade.unique, id, index, before, after);
         }
     }
-    Styles { by_node, unique: cascade.unique, fonts: Arc::new(cascade.fonts) }
+    let boxes = generator.finish(tree, &cascade.unique);
+    // Images look like the box they are in, but do not have its frame.
+    let image_styles: Vec<u32> =
+        boxes.iter().map(|b| if b.has_image() { cascade.compute(b.style, &[], &[], &[]) } else { 0 }).collect();
+    let Cascade { unique, fonts, .. } = cascade;
+    generated::add(doc, &boxes, &image_styles, &mut by_node);
+    Styles { by_node, unique, fonts: Arc::new(fonts) }
 }
 
 /// A rule and the sheet that has its declarations.
@@ -118,6 +141,17 @@ fn add_rules<'a>(rules: &mut Vec<SheetRule<'a>>, fonts: &mut Vec<FontFace>, shee
     let applies = |block: Option<u16>| block.is_none_or(|m| media[usize::from(m)]);
     rules.extend(sheet.rules.iter().filter(|r| applies(r.media)).map(|rule| (rule, sheet)));
     fonts.extend(sheet.fonts.iter().filter(|f| applies(f.media)).cloned());
+}
+
+fn adds_content((rule, sheet): SheetRule) -> bool {
+    rule.selector.pseudo.is_some()
+        && sheet.declarations_of(rule).iter().any(|declaration| match declaration {
+            Declaration::Known { property, value, .. } => {
+                *property == Property::Content && matches!(value, Value::Content(_))
+            }
+            Declaration::Pending { name, .. } => &**name == "content",
+            Declaration::Custom { .. } => false,
+        })
 }
 
 struct Cascade<'a> {
@@ -141,6 +175,10 @@ struct Cascade<'a> {
     /// Matching rules as (is from the page, specificity, number), which sorts
     /// them by strength. Kept to reuse the memory.
     matched: Vec<(bool, u32, u32)>,
+    /// Whether each rule can make a `::before` or `::after` exist.
+    adds_content: Vec<bool>,
+    /// Rules for `::before` and `::after` that may match.
+    pseudo_rules: [Vec<u32>; 2],
 }
 
 impl<'a> Cascade<'a> {
@@ -161,10 +199,40 @@ impl<'a> Cascade<'a> {
         self.compute(parent, &rules, &hints, &inline)
     }
 
-    /// Fills `matched` with the rules for an element, the weakest first.
+    /// The style of a box that style sheets add to the element that was just
+    /// styled, if there is one.
+    fn pseudo(&mut self, id: NodeId, parent: u32, pseudo: Pseudo) -> Option<u32> {
+        let matches = |number: &u32| self.matcher.matches(&self.rules[*number as usize].0.selector, id);
+        let candidates = &self.pseudo_rules[pseudo as usize];
+        // Many sheets have rules for all of them that do not add any, so look
+        // for one that does first.
+        if !candidates.iter().any(|n| self.adds_content[*n as usize] && matches(n))
+            || !self.ancestors.last().is_some_and(|(_, filter)| generated::can_contain(self.doc, id, filter))
+        {
+            return None;
+        }
+        let mut matched: Vec<_> = candidates.iter().filter(|n| matches(n)).map(|n| self.strength(*n)).collect();
+        matched.sort_unstable();
+        matched.dedup();
+        let rules: Box<[u32]> = matched.iter().map(|m| m.2).collect();
+        let index = match self.known.get(&(parent, rules.clone())) {
+            Some(index) => *index,
+            None => {
+                let index = self.compute(parent, &rules, &[], &[]);
+                self.known.insert((parent, rules), index);
+                index
+            }
+        };
+        let style = &self.unique[index as usize];
+        (style.content.is_some() && style.display != Display::None).then_some(index)
+    }
+
+    /// Fills `matched` with the rules for an element, the weakest first, and
+    /// `pseudo_rules`.
     fn match_rules(&mut self, id: NodeId) {
         let doc = self.doc;
         self.matched.clear();
+        self.pseudo_rules.iter_mut().for_each(Vec::clear);
         let classes = doc.attr(id, "class").unwrap_or_default();
         let named = [Key::Tag(doc.tag(id))]
             .into_iter()
@@ -184,10 +252,13 @@ impl<'a> Cascade<'a> {
         for key in named.chain(doc.attr_names(id).map(Key::Attr)).chain([Key::Any]) {
             for number in self.index.candidates(key) {
                 let (rule, _) = self.rules[number as usize];
-                if filter.may_match(&rule.ancestors) && self.matcher.matches(&rule.selector, id) {
-                    // The defaults are weaker than any other rule.
-                    let is_from_page = number >= self.default_count;
-                    self.matched.push((is_from_page, rule.selector.specificity, number));
+                if !filter.may_match(&rule.ancestors) {
+                    continue;
+                }
+                match rule.selector.pseudo {
+                    Some(pseudo) => self.pseudo_rules[pseudo as usize].push(number),
+                    None if self.matcher.matches(&rule.selector, id) => self.matched.push(self.strength(number)),
+                    None => {}
                 }
             }
         }
@@ -196,9 +267,15 @@ impl<'a> Cascade<'a> {
         self.matched.dedup();
     }
 
+    /// Sorts rules by how strong they are.
+    fn strength(&self, number: u32) -> (bool, u32, u32) {
+        // The defaults are weaker than any other rule.
+        (number >= self.default_count, self.rules[number as usize].0.selector.specificity, number)
+    }
+
     fn declarations(&self, number: u32) -> &'a [Declaration] {
         let (rule, sheet) = self.rules[number as usize];
-        &sheet.declarations[rule.declarations.start as usize..rule.declarations.end as usize]
+        sheet.declarations_of(rule)
     }
 
     fn compute(&mut self, parent: u32, rules: &[u32], hints: &[Declaration], inline: &[Declaration]) -> u32 {
@@ -225,7 +302,7 @@ impl<'a> Cascade<'a> {
         for only_first in [true, false] {
             for declaration in &ordered {
                 let mut apply = |property, value: &Value| {
-                    use crate::css::Property::{self, Color, Direction, FontSize};
+                    use Property::{Color, Direction, FontSize};
                     if matches!(property, FontSize | Color | Direction) == only_first {
                         let property = Property::physical(property, style.rtl);
                         style.apply(property, value, parent_style, &self.units);
@@ -293,9 +370,9 @@ mod tests {
 
     /// The style of the element with the id "x".
     fn style_of(html: &str, css: &[&str]) -> Style {
-        let doc = parse(html);
+        let mut doc = parse(html);
         let sheets: Vec<_> = css.iter().map(|css| sheet(css)).collect();
-        let styles = compute(&doc, &sheets, Window { width: 1600.0, height: 1200.0, scale: 2.0 });
+        let styles = compute(&mut doc, &sheets, Window { width: 1600.0, height: 1200.0, scale: 2.0 });
         let id = doc.descendants(ROOT).find(|n| doc.attr(*n, "id") == Some("x")).unwrap();
         styles.get(id).clone()
     }
@@ -366,8 +443,8 @@ mod tests {
 
     #[test]
     fn equal_elements_share_a_style() {
-        let doc = parse(&("<ul>".to_string() + &"<li class=a><a href=x>y</a>".repeat(1000)));
-        let styles = compute(&doc, &[sheet(".a{color:red}")], Window { width: 100.0, height: 100.0, scale: 1.0 });
+        let mut doc = parse(&("<ul>".to_string() + &"<li class=a><a href=x>y</a>".repeat(1000)));
+        let styles = compute(&mut doc, &[sheet(".a{color:red}")], Window { width: 100.0, height: 100.0, scale: 1.0 });
         assert!(styles.unique.len() < 10, "{}", styles.unique.len());
     }
 

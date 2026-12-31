@@ -72,7 +72,7 @@ impl Page {
     /// Lays the page out unless that has been done already.
     pub fn layout(&mut self, fonts: &mut Fonts, window: Window) -> &Layout {
         let styles = self.styles.get_or_insert_with(|| {
-            let styles = compute(&self.doc, &self.sheets, window);
+            let styles = compute(&mut self.doc, &self.sheets, window);
             fonts.use_set(&styles.fonts);
             styles
         });
@@ -96,6 +96,7 @@ impl Page {
     /// For when anything else has changed.
     pub fn drop_styles(&mut self) {
         (self.styles, self.layout) = (None, None);
+        self.doc.remove_generated();
     }
 
     /// Frees what is only needed while the page is shown.

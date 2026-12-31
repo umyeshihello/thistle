@@ -24,8 +24,8 @@ Reference numbers, from a 2.5 GHz Xeon E5-2680 v3 in December 2026:
 | What | Result |
 |---|---|
 | Parse the HTML of Wikipedia's Rust article (1 MB) | 28 ms |
-| Compute its styles | 30 ms |
-| Lay it out again (7,700 items) | 11 ms |
+| Compute its styles | 35 ms |
+| Lay it out again (8,350 items) | 12 ms |
 | Lay out the Arabic article about cats again (5,600 items) | 57 ms |
 | Redraw it at 1920 × 1080 | 6 ms |
 | RAM with a simple page | 25 MB |
@@ -111,6 +111,9 @@ asks `bidi`, which also knows the document, about directions. Do not add others.
 - **A CSS property**: name and accepted values in `css/property.rs`, shorthands
   in `css/shorthand.rs`, its meaning in `style/computed.rs` (both `apply` and
   `copy`), and its effect in `layout` or `browser/draw.rs`.
+- **Boxes that only style sheets know about** (`::before`, `::after`):
+  `style/generated.rs`. They are real nodes in the document that are taken out
+  before styles are computed again, so do not keep their `NodeId`s.
 - **Default looks of elements**: `style/ua.css`, not Rust code.
 - **Attributes that act like CSS**, such as `width`: `style/hints.rs`.
 - **A kind of layout**: its own file in `layout/`, plus its widths in

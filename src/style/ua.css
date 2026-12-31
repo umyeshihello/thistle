@@ -43,6 +43,8 @@ big { font-size: larger }
 mark { background: #ff0; color: #000 }
 sub { vertical-align: sub; font-size: .75em }
 sup { vertical-align: super; font-size: .75em }
+q::before { content: open-quote }
+q::after { content: close-quote }
 nobr { white-space: nowrap }
 input, select, button, textarea { display: inline-block }
 
