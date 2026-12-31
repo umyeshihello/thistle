@@ -24,7 +24,8 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
-      UPX: upx-5.3.1-win64
+      # Not just "UPX", which UPX itself reads options from.
+      UPX_NAME: upx-5.3.1-win64
       UPX_SHA256: 9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04
     steps:
       - uses: actions/checkout@v4
@@ -33,14 +34,14 @@ jobs:
       - name: Compress
         run: |
           $ErrorActionPreference = "Stop"
-          curl.exe -sSfLO "https://github.com/upx/upx/releases/download/v5.3.1/$env:UPX.zip"
-          if ((Get-FileHash "$env:UPX.zip").Hash -ne $env:UPX_SHA256) { throw "UPX has the wrong hash" }
-          Expand-Archive "$env:UPX.zip" .
+          curl.exe -sSfLO "https://github.com/upx/upx/releases/download/v5.3.1/$env:UPX_NAME.zip"
+          if ((Get-FileHash "$env:UPX_NAME.zip").Hash -ne $env:UPX_SHA256) { throw "UPX has the wrong hash" }
+          Expand-Archive "$env:UPX_NAME.zip" .
           Copy-Item target/release/thistle.exe thistle.exe
           Copy-Item target/release/examples/images.exe images.exe
-          & "$env:UPX/upx.exe" -9 thistle.exe images.exe
+          & "$env:UPX_NAME/upx.exe" -9 thistle.exe images.exe
           if ($LASTEXITCODE -ne 0) { throw "UPX failed" }
-          & "$env:UPX/upx.exe" -t thistle.exe
+          & "$env:UPX_NAME/upx.exe" -t thistle.exe
           if ($LASTEXITCODE -ne 0) { throw "the compressed program is damaged" }
       - name: Check that recovering from panics still works
         run: |
