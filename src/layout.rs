@@ -709,7 +709,9 @@ mod tests {
         let (items, _) = render("aaa <a href=x>bbb</a>,", 75.0);
         assert!(items[1].starts_with("bbb@8,28") && items[2].contains(",28"), "{items:?}");
         assert_eq!(texts("wwwwwwwwww", 60.0), ["www", "www", "www", "w"]);
-        assert_eq!(texts("日本語日本語", 60.0).len(), 3);
+        // Room for two and a half characters, whichever font they come from.
+        let character = Fonts::default().width(Face::Regular, 16.0, "日");
+        assert_eq!(texts("日本語日本語", 16.0 + 2.5 * character).len(), 3);
     }
 
     #[test]
