@@ -1,14 +1,18 @@
 [package]
 name = "thistle"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A small web browser engine written from scratch"
 license = "MIT"
 repository = "https://github.com/umyeshihello/thistle"
 
 [dependencies]
-# Glyph outlines and rasterising.
-ab_glyph = "0.2"
+# Fonts: drawing outlines, rules for joining letters, the compression of web
+# fonts, and the order of right-to-left text.
+ab_glyph_rasterizer = "0.1"
+harfrust = "0.16"
+unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
+wuff = "0.2"
 # System fallback fonts are mapped, not read, so only the pages in use cost RAM.
 memmap2 = "0.9"
 # Image formats. How they fit together is in src/image.

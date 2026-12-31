@@ -2,6 +2,7 @@
 
 use super::calc::{Calc, calc, is_calc, length};
 use super::color;
+use super::font_face::Families;
 use super::tokenizer::{Token, Tokenizer};
 use crate::canvas::Color;
 use std::sync::Arc;
@@ -60,6 +61,8 @@ named! {
         TextTop "text-top", TextBottom "text-bottom",
         Disc "disc", Circle "circle", Square "square", Decimal "decimal",
         Visible "visible", Hidden "hidden", Collapse "collapse", Scroll "scroll", Clip "clip",
+        Ltr "ltr", Rtl "rtl", Embed "embed", Isolate "isolate", BidiOverride "bidi-override",
+        IsolateOverride "isolate-override", Plaintext "plaintext",
         Separate "separate", ContentBox "content-box", BorderBox "border-box",
         Solid "solid", Dashed "dashed", Dotted "dotted", Double "double",
         Cover "cover", Contain "contain", Fill "fill", ScaleDown "scale-down",
@@ -95,6 +98,14 @@ named! {
         BorderTopColor "border-top-color", BorderRightColor "border-right-color",
         BorderBottomColor "border-bottom-color", BorderLeftColor "border-left-color",
         Top "top", Right "right", Bottom "bottom", Left "left",
+        // These become one of the above once the direction is known.
+        MarginStart "margin-inline-start", MarginEnd "margin-inline-end",
+        PaddingStart "padding-inline-start", PaddingEnd "padding-inline-end",
+        BorderStartWidth "border-inline-start-width", BorderEndWidth "border-inline-end-width",
+        BorderStartStyle "border-inline-start-style", BorderEndStyle "border-inline-end-style",
+        BorderStartColor "border-inline-start-color", BorderEndColor "border-inline-end-color",
+        InsetStart "inset-inline-start", InsetEnd "inset-inline-end",
+        Direction "direction", UnicodeBidi "unicode-bidi",
         TranslateX "-thistle-translate-x", TranslateY "-thistle-translate-y",
         BorderCollapse "border-collapse", BorderSpacing "border-spacing",
         FlexDirection "flex-direction", FlexWrap "flex-wrap",
@@ -127,6 +138,7 @@ pub enum Value {
     Color(Color),
     /// In a thin pointer, because it would make all other values larger too.
     Url(Arc<String>),
+    Families(Arc<Families>),
 }
 
 // What a property accepts besides its keywords.
@@ -137,6 +149,27 @@ const COLOR: u8 = 8;
 const NEGATIVE: u8 = 16;
 
 impl Property {
+    /// The side that a logical property is about (CSS Logical Properties).
+    pub fn physical(self, rtl: bool) -> Property {
+        use Property::*;
+        let pick = |left, right| if rtl { right } else { left };
+        match self {
+            MarginStart => pick(MarginLeft, MarginRight),
+            MarginEnd => pick(MarginRight, MarginLeft),
+            PaddingStart => pick(PaddingLeft, PaddingRight),
+            PaddingEnd => pick(PaddingRight, PaddingLeft),
+            BorderStartWidth => pick(BorderLeftWidth, BorderRightWidth),
+            BorderEndWidth => pick(BorderRightWidth, BorderLeftWidth),
+            BorderStartStyle => pick(BorderLeftStyle, BorderRightStyle),
+            BorderEndStyle => pick(BorderRightStyle, BorderLeftStyle),
+            BorderStartColor => pick(BorderLeftColor, BorderRightColor),
+            BorderEndColor => pick(BorderRightColor, BorderLeftColor),
+            InsetStart => pick(Left, Right),
+            InsetEnd => pick(Right, Left),
+            property => property,
+        }
+    }
+
     pub fn is_inherited(self) -> bool {
         use Property::*;
         matches!(
@@ -150,6 +183,7 @@ impl Property {
                 | FontFamily
                 | LineHeight
                 | TextAlign
+                | Direction
                 | WhiteSpace
                 | ListStyle
                 | Visibility
@@ -162,7 +196,7 @@ impl Property {
         use Keyword as K;
         use Property::*;
         const SIZE: u8 = LENGTH | PERCENT;
-        match self {
+        match self.physical(false) {
             Display => (
                 &[
                     K::None,
@@ -277,6 +311,11 @@ impl Property {
                 0,
             ),
             RowGap | ColumnGap => (&[K::Normal], SIZE),
+            Direction => (&[K::Ltr, K::Rtl], 0),
+            UnicodeBidi => (&[K::Normal, K::Embed, K::Isolate, K::BidiOverride, K::IsolateOverride, K::Plaintext], 0),
+            // Replaced by the physical ones above.
+            MarginStart | MarginEnd | PaddingStart | PaddingEnd | InsetStart | InsetEnd | BorderStartWidth
+            | BorderEndWidth | BorderStartStyle | BorderEndStyle | BorderStartColor | BorderEndColor => (&[], 0),
         }
     }
 

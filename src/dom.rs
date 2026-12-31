@@ -273,6 +273,14 @@ impl Document {
         Some(self.nodes[id as usize].first_child).filter(|n| *n != NONE)
     }
 
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        Some(self.nodes[id as usize].next_sibling).filter(|n| *n != NONE)
+    }
+
+    pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        Some(self.nodes[id as usize].previous_sibling).filter(|n| *n != NONE)
+    }
+
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let mut next = self.nodes[id as usize].first_child;
         std::iter::from_fn(move || {
@@ -284,13 +292,12 @@ impl Document {
 
     /// The elements before a node with the same parent, closest first.
     pub fn previous_elements(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let previous = |id: &NodeId| Some(self.nodes[*id as usize].previous_sibling).filter(|n| *n != NONE);
-        std::iter::successors(previous(&id), previous).filter(|n| !self.tag(*n).is_empty())
+        std::iter::successors(self.previous_sibling(id), |id| self.previous_sibling(*id))
+            .filter(|n| !self.tag(*n).is_empty())
     }
 
     pub fn next_elements(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let next = |id: &NodeId| Some(self.nodes[*id as usize].next_sibling).filter(|n| *n != NONE);
-        std::iter::successors(next(&id), next).filter(|n| !self.tag(*n).is_empty())
+        std::iter::successors(self.next_sibling(id), |id| self.next_sibling(*id)).filter(|n| !self.tag(*n).is_empty())
     }
 
     /// The number of nodes. Ids are smaller than this.

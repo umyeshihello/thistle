@@ -6,13 +6,14 @@ mod hints;
 mod variables;
 
 use crate::css::{
-    Declaration, Filter, Index, Key, Keyword, Matcher, MediaList, Rule, Stylesheet, Value, Viewport, longhands,
-    parse_declarations, parse_value,
+    Declaration, Filter, FontFace, Index, Key, Keyword, Matcher, MediaList, Rule, Stylesheet, Value, Viewport,
+    longhands, parse_declarations, parse_value,
 };
 use crate::dom::{Document, NodeId, ROOT};
+use crate::font::FontSet;
 use computed::Units;
 pub use computed::{
-    Align, Display, Distribute, Fit, Length, LineHeight, Marker, Paint, Position, Side, Style, Vertical,
+    Align, Display, Distribute, Embedding, Fit, Length, LineHeight, Marker, Paint, Position, Side, Style, Vertical,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -49,6 +50,8 @@ pub struct Styles {
     /// Index into `unique` for each node.
     by_node: Vec<u32>,
     unique: Vec<Style>,
+    /// What the numbers in `Style::web_fonts` stand for.
+    pub fonts: Arc<FontSet>,
 }
 
 /// A length outside of a style sheet, in device pixels.
@@ -68,11 +71,11 @@ pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
     let root = Style::root(16.0 * window.scale);
     let units = Units::new(window);
     let viewport = window.viewport();
-    let mut rules = Vec::new();
-    add_rules(&mut rules, &DEFAULTS, viewport);
+    let (mut rules, mut faces) = (Vec::new(), Vec::new());
+    add_rules(&mut rules, &mut faces, &DEFAULTS, viewport);
     let default_count = rules.len() as u32;
     for sheet in sheets.iter().filter(|s| s.media.iter().all(|m| m.matches(viewport))) {
-        add_rules(&mut rules, &sheet.rules, viewport);
+        add_rules(&mut rules, &mut faces, &sheet.rules, viewport);
     }
     let mut cascade = Cascade {
         doc,
@@ -82,6 +85,7 @@ pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
         default_count,
         units,
         unique: vec![root],
+        fonts: FontSet::new(faces),
         scopes: vec![None],
         known: HashMap::new(),
         ancestors: Vec::new(),
@@ -98,21 +102,22 @@ pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
             cascade.units.rem = cascade.unique[by_node[id as usize] as usize].size;
         }
     }
-    Styles { by_node, unique: cascade.unique }
+    Styles { by_node, unique: cascade.unique, fonts: Arc::new(cascade.fonts) }
 }
 
 /// A rule and the sheet that has its declarations.
 type SheetRule<'a> = (&'a Rule, &'a Stylesheet);
 
-/// Adds the rules of a sheet that apply in this window.
-fn add_rules<'a>(rules: &mut Vec<SheetRule<'a>>, sheet: &'a Stylesheet, viewport: Viewport) {
+/// Adds the rules and fonts of a sheet that apply in this window.
+fn add_rules<'a>(rules: &mut Vec<SheetRule<'a>>, fonts: &mut Vec<FontFace>, sheet: &'a Stylesheet, viewport: Viewport) {
     let mut media: Vec<bool> = Vec::with_capacity(sheet.media.len());
     for block in &sheet.media {
         let parent = block.parent.is_none_or(|p| media[usize::from(p)]);
         media.push(parent && block.query.matches(viewport));
     }
-    let applies = |rule: &&Rule| rule.media.is_none_or(|m| media[usize::from(m)]);
-    rules.extend(sheet.rules.iter().filter(applies).map(|rule| (rule, sheet)));
+    let applies = |block: Option<u16>| block.is_none_or(|m| media[usize::from(m)]);
+    rules.extend(sheet.rules.iter().filter(|r| applies(r.media)).map(|rule| (rule, sheet)));
+    fonts.extend(sheet.fonts.iter().filter(|f| applies(f.media)).cloned());
 }
 
 struct Cascade<'a> {
@@ -124,6 +129,7 @@ struct Cascade<'a> {
     index: Index,
     units: Units,
     unique: Vec<Style>,
+    fonts: FontSet,
     /// The custom properties that go with each unique style.
     scopes: Vec<Option<Rc<Scope>>>,
     /// Unique styles by parent style and matching rules. Elements that agree in
@@ -213,13 +219,15 @@ impl<'a> Cascade<'a> {
         let scope = self.scope(parent, &ordered);
         let parent_style = &self.unique[parent as usize];
         let mut style = parent_style.inherit();
-        // Other properties can be relative to the font size, and borders and
-        // backgrounds to the text colour, so these two come first.
+        // Other properties can be relative to the font size, borders and
+        // backgrounds to the text colour, and "start" is a side that depends
+        // on the direction, so these three come first.
         for only_first in [true, false] {
             for declaration in &ordered {
                 let mut apply = |property, value: &Value| {
-                    use crate::css::Property::{Color, FontSize};
-                    if matches!(property, FontSize | Color) == only_first {
+                    use crate::css::Property::{self, Color, Direction, FontSize};
+                    if matches!(property, FontSize | Color | Direction) == only_first {
+                        let property = Property::physical(property, style.rtl);
                         style.apply(property, value, parent_style, &self.units);
                     }
                 };
@@ -252,6 +260,10 @@ impl<'a> Cascade<'a> {
         if style.is_out_of_flow() {
             style.float = None;
         }
+        style.web_fonts = match &style.families {
+            Some(families) => self.fonts.group(families, style.weight, style.italic),
+            None => 0,
+        };
         self.unique.push(style);
         self.scopes.push(scope);
         self.unique.len() as u32 - 1
@@ -357,5 +369,33 @@ mod tests {
         let doc = parse(&("<ul>".to_string() + &"<li class=a><a href=x>y</a>".repeat(1000)));
         let styles = compute(&doc, &[sheet(".a{color:red}")], Window { width: 100.0, height: 100.0, scale: 1.0 });
         assert!(styles.unique.len() < 10, "{}", styles.unique.len());
+    }
+
+    #[test]
+    fn directions() {
+        let sides = |style: &Style| (style.padding[3].pixels, style.padding[1].pixels);
+        let html = "<div dir=rtl><p id=x>";
+        let css = "p{padding-inline-start:5px;padding-left:1px;border-inline-end:2px solid;margin-inline:3px 4px}";
+        let style = style_of(html, &[css]);
+        assert!(style.rtl);
+        assert_eq!(sides(&style), (2.0, 10.0));
+        assert_eq!((style.border(3), style.margin[1].unwrap().pixels), (4.0, 6.0));
+        assert_eq!(sides(&style_of("<ul dir=RTL id=x>", &[])), (0.0, 80.0));
+        assert_eq!(sides(&style_of("<ul id=x>", &[])), (80.0, 0.0));
+        assert!(!style_of("<div dir=rtl><p id=x dir=ltr>", &[]).rtl);
+        assert!(
+            style_of("<p id=x dir=auto>1 <b>ש", &[]).rtl && !style_of("<div dir=rtl><p id=x dir=auto>a ש", &[]).rtl
+        );
+        assert!(style_of("<p>a <bdi id=x>ש</bdi>", &[]).rtl);
+        assert_eq!(style_of("<bdo id=x dir=rtl>a", &[]).embedding, Embedding::Override);
+    }
+
+    #[test]
+    fn web_fonts() {
+        let face = "@font-face{font-family:'My Font';src:url(a)} @media print{@font-face{font-family:b;src:url(b)}}";
+        let group = |css: &str| style_of("<p><b id=x>", &[face, css]).web_fonts;
+        // Normal and bold text are different groups.
+        assert_eq!((group("p{font-family:Arial,my font}"), group("p{font-family:b,sans-serif}"), group("")), (2, 0, 0));
+        assert_eq!(group("p{font-family:My Font} b{font-family:serif}"), 0);
     }
 }

@@ -2,7 +2,7 @@
 
 use super::Layouter;
 use super::flow::breaks_anywhere;
-use crate::dom::NodeId;
+use crate::dom::{NodeId, Span};
 use crate::font::Face;
 use crate::form::{self, Control};
 use crate::style::{Display, Length, Style};
@@ -141,7 +141,7 @@ impl Layouter<'_> {
         let doc = self.doc;
         let style = self.styles.get(id);
         if let Some(span) = doc.text_span(id) {
-            self.measure_text(doc.str(span), style, measure);
+            self.measure_text(id, span, style, measure);
             return;
         }
         if style.display == Display::None || style.is_out_of_flow() {
@@ -156,7 +156,13 @@ impl Layouter<'_> {
         match doc.tag(id) {
             "br" => measure.end_line(),
             "wbr" => measure.allow_break(),
-            "img" if !is_image => self.measure_text(doc.attr(id, "alt").unwrap_or("[image]"), style, measure),
+            "img" if !is_image => match doc.attr_span(id, "alt") {
+                Some(alt) => self.measure_text(id, alt, style, measure),
+                None => {
+                    let width = self.fonts.width(style.face(), style.size, "[image]");
+                    measure.add(Extent { min: width, max: width });
+                }
+            },
             _ if style.display == Display::Inline && !is_image => {
                 let side = |side: usize| style.margin[side].map_or(0.0, |m| m.pixels) + style.frame(side, 0.0);
                 let lead = side(1) + side(3);
@@ -176,15 +182,22 @@ impl Layouter<'_> {
         }
     }
 
-    fn measure_text(&mut self, text: &str, style: &Style, measure: &mut Measure) {
+    fn measure_text(&mut self, id: NodeId, span: Span, style: &Style, measure: &mut Measure) {
         let space = self.fonts.advance(style.face(), ' ') * style.size;
-        for (i, line) in text.split('\n').enumerate() {
-            if i > 0 && style.keep_lines {
-                measure.end_line();
+        let mut end = span.start;
+        for (i, line) in self.doc.str(span).split('\n').enumerate() {
+            if i > 0 {
+                end += 1;
+                if style.keep_lines {
+                    measure.end_line();
+                }
             }
             for word in line.split_inclusive(|c: char| c.is_ascii_whitespace() || breaks_anywhere(c)) {
                 let trimmed = word.trim_end_matches(|c: char| c.is_ascii_whitespace());
-                let width = self.fonts.width(style.face(), style.size, trimmed);
+                let start = end;
+                end += word.len() as u32;
+                let trimmed_span = Span { start, end: start + trimmed.len() as u32 };
+                let width = self.text_width(id, trimmed_span, style);
                 measure.add(Extent { min: width, max: width });
                 if trimmed.len() < word.len() {
                     // Not part of the extent until something follows it, unless
@@ -245,7 +258,7 @@ impl Layouter<'_> {
         let number = |attr, default: f32| {
             doc.attr(id, attr).and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).unwrap_or(default)
         };
-        let mut width = |text: &str| self.fonts.width(Face::Regular, size, text);
+        let mut width = |text: &str| self.fonts.width(Face::REGULAR, size, text);
         let (natural, height) = match control {
             Control::Hidden => return (0.0, 0.0),
             Control::Checkbox | Control::Radio => return (size, size),

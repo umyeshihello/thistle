@@ -272,6 +272,7 @@ impl Browser {
                 }
                 needs_layout
             }
+            Event::Font(url, font) => self.fonts.loaded(&url, font),
             Event::Bitmap(image, size, bitmap) => {
                 self.needs_redraw = true;
                 self.page.images.decoded(image, size, bitmap)
@@ -307,6 +308,7 @@ impl Browser {
         self.cancel.cancel();
         self.cancel = Cancel::default();
         self.visit += 1;
+        self.fonts.leave_page();
         // The page before this one has just been dropped or put to sleep.
         std::thread::spawn(crate::memory::give_back);
         self.drag = Drag::Nothing;
@@ -390,6 +392,10 @@ impl Browser {
         let width = self.width as f32 - SCROLLBAR * self.scale;
         let window = Window { width: width.max(1.0), height: self.view().h, scale: self.scale };
         self.page.layout(&mut self.fonts, window);
+        for url in self.fonts.take_wanted() {
+            let task = Task::Font(self.page.url.scheme == "https", url);
+            (self.start)(self.visit, self.cancel.clone(), task);
+        }
         (self.last_relayout, self.relayout_due) = (Instant::now(), None);
         self.selection = None;
         self.scroll_by(0.0);
@@ -631,14 +637,16 @@ impl Browser {
                 let item = self.page.current_layout()?.items.iter().find(|i| i.node == *id)?;
                 let ItemKind::Control(control) = item.kind else { return None };
                 let y = item.rect.y + self.view().y - self.page.scroll;
-                control.is_editable().then(|| control_field(control, Rect { y, ..item.rect }, self.scale))
+                control
+                    .is_editable()
+                    .then(|| control_field(control, Rect { y, ..item.rect }, self.scale, self.page.is_rtl(*id)))
             }
         }
     }
 
     fn address_field(&self) -> Field {
         let (rect, scale) = (self.address_rect(), self.scale);
-        Field { rect, size: FONT_SIZE * scale, scale, multiline: false, password: false }
+        Field { rect, size: FONT_SIZE * scale, scale, multiline: false, password: false, rtl: false }
     }
 
     /// Puts the selected text into `copied`. Returns whether there was any.
@@ -841,10 +849,10 @@ impl Browser {
 }
 
 /// Describes an editable control. `rect` is where it is in the window.
-fn control_field(control: Control, rect: Rect, scale: f32) -> Field {
+fn control_field(control: Control, rect: Rect, scale: f32, rtl: bool) -> Field {
     let multiline = control == Control::TextArea;
     let size = if multiline { 16.0 * scale } else { rect.h / 1.7 };
-    Field { rect, size, scale, multiline, password: control == Control::Password }
+    Field { rect, size, scale, multiline, password: control == Control::Password, rtl }
 }
 
 #[cfg(test)]

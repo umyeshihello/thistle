@@ -10,7 +10,7 @@ use thistle::html::parse;
 use thistle::image::Bitmap;
 use thistle::images::Images;
 use thistle::layout::{ItemKind, Layout};
-use thistle::selection::Selection;
+use thistle::selection::{Position, Selection};
 use thistle::style::{Sheet, Window, compute};
 use thistle::url::Url;
 
@@ -33,7 +33,7 @@ impl Random {
 const TAGS: &[&str] = &[
     "div", "p", "b", "a", "span", "ul", "li", "table", "tr", "td", "tbody", "caption", "form", "input", "button", "br",
     "img", "h1", "i", "select", "option", "textarea", "pre", "center", "svg", "style", "title", "template", "picture",
-    "source", "path", "use", "col",
+    "source", "path", "use", "col", "bdi", "bdo",
 ];
 const ATTRS: &[&str] = &[
     "class=a",
@@ -65,6 +65,8 @@ const ATTRS: &[&str] = &[
     "value=2147483647",
     "size=99999999",
     "cols=-1",
+    "dir=rtl",
+    "dir=auto",
 ];
 const PROPERTIES: &[&str] = &[
     "display",
@@ -112,6 +114,10 @@ const PROPERTIES: &[&str] = &[
     "mask-image",
     "object-fit",
     "fill",
+    "direction",
+    "unicode-bidi",
+    "margin-inline-start",
+    "inset-inline",
 ];
 const VALUES: &[&str] = &[
     "none",
@@ -175,6 +181,9 @@ const VALUES: &[&str] = &[
     "decimal",
     "super",
     "bottom",
+    "rtl",
+    "isolate",
+    "bidi-override",
 ];
 
 fn random_html(random: &mut Random) -> String {
@@ -190,8 +199,24 @@ fn random_html(random: &mut Random) -> String {
             }
             5..=6 => html += &format!("</{}>", random.pick(TAGS)),
             _ => {
-                html +=
-                    random.pick(&["word ", "two words", "日本", "\n", " ", "&amp;", "&", "<", "looooooooooong", "é"])
+                html += random.pick(&[
+                    "word ",
+                    "two words",
+                    "日本",
+                    "\n",
+                    " ",
+                    "&amp;",
+                    "&",
+                    "<",
+                    "looooooooooong",
+                    "é",
+                    "سلام",
+                    "(אב",
+                    "12",
+                    "\u{202e}",
+                    "\u{2069}",
+                    "e\u{301}",
+                ])
             }
         }
     }
@@ -260,6 +285,9 @@ fn random_pages() {
             }
             assert!(layout.height.is_finite());
             assert!(layout.items.iter().all(|i| i.rect.x.is_finite() && i.rect.y.is_finite() && i.rect.w.is_finite()));
+            for (x, y) in [(0.0, 0.0), (width / 2.0, 20.0), (width, layout.height)] {
+                Position::at(&layout, &doc, &mut fonts, x, y);
+            }
             if let Some(selection) = Selection::all(&layout) {
                 selection.text(&layout, &doc);
             }

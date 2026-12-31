@@ -1,9 +1,10 @@
-//! Loads pages, their style sheets and their images.
+//! Loads pages, their style sheets, images and fonts.
 
 mod cache;
 
 use crate::css::{MediaList, Stylesheet};
 use crate::dom::Document;
+use crate::font::{self, Font};
 use crate::html::decode_bytes;
 use crate::image::{Bitmap, Frame, Image};
 use crate::images::{FrameJob, ImageId};
@@ -11,7 +12,7 @@ use crate::net::{Cancel, Client, Kind, Request, Response};
 use crate::page::Page;
 use crate::pool::Pool;
 use crate::style::Sheet;
-use crate::url::Url;
+use crate::url::{Url, decode_data_url, is_data_url};
 use cache::{Cache, key, lifetime};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
@@ -24,9 +25,11 @@ const MAX_IMPORT_DEPTH: usize = 4;
 const MAX_SHEETS: usize = 64;
 /// How much memory to use for image files that no page needs right now.
 const IMAGE_CACHE_SIZE: usize = 32 << 20;
+/// Counts the files as they were sent, which are about half as large.
+const FONT_CACHE_SIZE: usize = 4 << 20;
 const STYLE_CACHE_SIZE: usize = 32;
-/// How long images are kept if the server does not say. They rarely change.
-const IMAGE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// How long images and fonts are kept if the server does not say. They rarely change.
+const FILE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// What a page needs from the outside.
 pub enum Task {
@@ -35,15 +38,18 @@ pub enum Task {
     /// Decodes an image to a size.
     Decode(ImageId, Image, (u32, u32)),
     Frame(Box<FrameJob>),
+    /// Loads a font from an address. The first is whether the page is secure.
+    Font(bool, Arc<str>),
 }
 
-/// The result of a task. For images, `None` means that they are not usable.
+/// The result of a task. For images and fonts, `None` means that they are not usable.
 pub enum Event {
     Page(Box<Page>),
     Image(ImageId, Option<Image>),
     Bitmap(ImageId, (u32, u32), Option<Bitmap>),
     /// `None` after the last frame.
     Frame(Box<FrameJob>, Option<Frame>),
+    Font(Arc<str>, Option<Font>),
 }
 
 /// Can be shared between threads.
@@ -53,6 +59,7 @@ pub struct Loader {
     /// The pages of a site mostly use the same style sheets and icons.
     styles: Cache<Arc<Stylesheet>>,
     images: Cache<Image>,
+    fonts: Cache<Font>,
 }
 
 impl Default for Loader {
@@ -62,6 +69,7 @@ impl Default for Loader {
             pool: Arc::default(),
             styles: Cache::new(STYLE_CACHE_SIZE),
             images: Cache::new(IMAGE_CACHE_SIZE),
+            fonts: Cache::new(FONT_CACHE_SIZE),
         }
     }
 }
@@ -93,6 +101,7 @@ impl Loader {
                     done(Event::Bitmap(id, size, image.decode(size)));
                 }
             }),
+            Task::Font(is_secure, address) => self.load_font(is_secure, address, cancel, done),
             Task::Frame(mut job) => self.pool.run(move || {
                 if !cancel.is_cancelled() {
                     let frame = job.run();
@@ -102,8 +111,51 @@ impl Loader {
         }
     }
 
+    fn load_font(
+        self: &Arc<Self>,
+        is_secure: bool,
+        address: Arc<str>,
+        cancel: Cancel,
+        done: impl FnOnce(Event) + Send + 'static,
+    ) {
+        let loader = self.clone();
+        if is_data_url(&address) {
+            self.pool.run(move || {
+                let font = decode_data_url(&address).and_then(font::decode);
+                done(Event::Font(address, font));
+            });
+            return;
+        }
+        let url = Url::parse(&address).ok().filter(|url| url.is_http() && (url.scheme == "https" || !is_secure));
+        let Some(url) = url else { return done(Event::Font(address, None)) };
+        if let Some(font) = self.fonts.get(&url) {
+            return done(Event::Font(address, Some(font)));
+        }
+        let request = Request { kind: Kind::Font, ..Request::get(url.clone()) };
+        self.client.submit(request, cancel, move |result| {
+            // Unpacking takes too long for the network thread.
+            loader.pool.clone().run(move || {
+                let font = result.ok().and_then(|(_, response)| loader.receive_font(&url, response));
+                done(Event::Font(address, font));
+            });
+        });
+    }
+
+    fn receive_font(&self, url: &Url, response: Response) -> Option<Font> {
+        let lifetime = lifetime(&response, FILE_LIFETIME);
+        if !(200..300).contains(&response.status) {
+            return None;
+        }
+        let size = response.body.len();
+        let font = font::decode(response.body)?;
+        if let Some(lifetime) = lifetime {
+            self.fonts.insert(url, font.clone(), size, lifetime);
+        }
+        Some(font)
+    }
+
     fn receive_image(&self, url: &Url, response: Response) -> Option<Image> {
-        let lifetime = lifetime(&response, IMAGE_LIFETIME);
+        let lifetime = lifetime(&response, FILE_LIFETIME);
         if !(200..300).contains(&response.status) {
             return None;
         }

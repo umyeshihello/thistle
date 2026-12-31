@@ -1,11 +1,18 @@
 //! Attributes from before CSS, such as `width` and `bgcolor`, turned into
 //! declarations (WHATWG HTML section 15).
 
+use crate::bidi::first_direction;
 use crate::css::{Declaration, parse_declarations};
 use crate::dom::{Document, NodeId};
 
 pub fn declarations(doc: &Document, id: NodeId) -> Vec<Declaration> {
     let tag = doc.tag(id);
+    let dir = doc.attr(id, "dir");
+    if dir.is_some_and(|d| d.trim().eq_ignore_ascii_case("auto")) || tag == "bdi" && dir.is_none() {
+        let texts = doc.descendants(id).filter_map(|n| doc.text_span(n)).map(|span| doc.str(span));
+        let direction = if first_direction(texts) == Some(true) { "rtl" } else { "ltr" };
+        return parse_declarations(&format!("direction:{direction}"));
+    }
     if !matches!(
         tag,
         "table" | "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" | "body" | "font" | "hr" | "img" | "svg"

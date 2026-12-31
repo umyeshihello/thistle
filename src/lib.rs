@@ -5,6 +5,7 @@
 //! and [`layout`] turn both into positioned boxes, and [`canvas`] draws them. [`browser`] ties them together
 //! into a user interface that does not depend on any windowing system.
 
+pub mod bidi;
 pub mod browser;
 pub mod canvas;
 pub mod css;

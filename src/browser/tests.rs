@@ -267,6 +267,12 @@ impl Test {
                     let frame = job.run();
                     Event::Frame(job, frame)
                 }
+                Task::Font(_, url) => {
+                    log.push(format!("font {url}"));
+                    let font = include_bytes!("../../tests/fonts/wide.woff2");
+                    let is_there = !url.contains("missing");
+                    Event::Font(url, is_there.then(|| crate::font::decode(font.to_vec()).unwrap()))
+                }
                 Task::Page(_) => unreachable!(),
             };
             self.browser.handle(id, event);
@@ -424,4 +430,32 @@ fn parts_match_the_whole() {
             assert_eq!(*pixel, if is_inside { whole[at] } else { 0x123456 }, "part {i}, {} {}", at % 400, at / 400);
         }
     }
+}
+
+#[test]
+fn web_fonts_replace_others_once_they_are_there() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    let css = "@font-face{font-family:w;src:url(missing.woff),url(w.woff2)}
+         @font-face{font-family:w;font-weight:700;src:url(unused)} @font-face{font-family:w;src:url(y);unicode-range:U+400}
+         p{font-family:w}";
+    let (id, request) = t.requests.borrow().last().unwrap().clone();
+    let mut page = Page::from_html(request.url, "<p>ab<p>ab");
+    let mut rules = crate::css::Stylesheet::parse(css);
+    rules.resolve_urls(&Url::parse("https://a.example/x/").unwrap());
+    page.sheets = vec![crate::style::Sheet { rules: rules.into(), media: Vec::new() }];
+    t.browser.loaded(id, page);
+    let width = |t: &Test| t.browser.page.current_layout().unwrap().items[0].rect.w;
+    let before = width(&t);
+    assert_eq!(t.work(), ["font https://a.example/x/missing.woff"]);
+    std::thread::sleep(Duration::from_millis(300));
+    t.browser.tick();
+    assert_eq!(width(&t), before);
+    assert_eq!(t.work(), ["font https://a.example/x/w.woff2"], "the next one in the list");
+    std::thread::sleep(Duration::from_millis(300));
+    t.browser.tick();
+    assert_eq!(width(&t), 2.0 * 2.0 * 16.0, "all letters are two ems wide");
+    assert_eq!(t.work(), Vec::<String>::new());
+    t.browser.resize(500, 300, 1.0);
+    assert_eq!((width(&t), t.work().len()), (64.0, 0), "the font stays");
 }

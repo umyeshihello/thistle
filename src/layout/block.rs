@@ -55,7 +55,9 @@ impl Layouter<'_> {
             + match (margin(3), margin(1)) {
                 (None, None) => free / 2.0,
                 (None, Some(_)) => free,
-                (Some(before), _) => before + if centers { free / 2.0 } else { 0.0 },
+                (Some(before), _) if centers => before + free / 2.0,
+                (Some(before), Some(_)) if flow.rtl => before + free,
+                (Some(before), _) => before,
             };
 
         let from = self.mark();
@@ -89,14 +91,14 @@ impl Layouter<'_> {
         }
         flow.y += above;
 
-        let before = (flow.left, flow.width, flow.strut);
+        let before = (flow.left, flow.width, flow.strut, flow.rtl);
         flow.left = x + style.frame(3, container);
         flow.width = (width - style.frame_width(container)).max(1.0);
-        flow.strut = style.line_extent();
+        (flow.strut, flow.rtl) = (style.line_extent(), style.rtl);
         let is_container = self.enter_container(style, x, flow.next_y() - style.padding[0].of(container), width);
         self.contents(flow, id);
         self.finish_line(flow);
-        (flow.left, flow.width, flow.strut) = before;
+        (flow.left, flow.width, flow.strut, flow.rtl) = before;
 
         if below > 0.0 || has_height {
             flow.apply_margin();
@@ -140,7 +142,7 @@ impl Layouter<'_> {
         let top = y + style.frame(0, container);
         let left = x + style.frame(3, container);
         let mut flow = Flow::new(left, top, width - style.frame_width(container));
-        flow.strut = style.line_extent();
+        (flow.strut, flow.rtl) = (style.line_extent(), style.rtl);
         let is_container = self.enter_container(style, x, y + style.border(0), width);
         match style.display {
             Display::Flex | Display::InlineFlex => self.flex(&mut flow, id, style),
@@ -219,9 +221,11 @@ impl Layouter<'_> {
             (Some(left), Some(right)) if style.margin[1].is_none() && style.margin[3].is_none() => {
                 parent_x + left + (container - left - right - width) / 2.0
             }
-            (Some(left), _) => parent_x + left + margin(3),
-            (None, Some(right)) => parent_x + container - right - width - margin(1),
-            (None, None) => flow.left + margin(3),
+            // With both and a width, the direction decides which one counts.
+            (Some(left), right) if right.is_none() || !flow.rtl => parent_x + left + margin(3),
+            (_, Some(right)) => parent_x + container - right - width - margin(1),
+            _ if flow.rtl => flow.left + flow.width - width - margin(1),
+            _ => flow.left + margin(3),
         };
         let top = style.inset[0];
         let y = match (top, style.inset[2]) {

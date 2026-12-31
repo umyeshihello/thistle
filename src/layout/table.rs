@@ -71,6 +71,7 @@ impl Layouter<'_> {
             lefts.push(lefts[lefts.len() - 1] + width + spacing);
         }
 
+        let is_rtl = style.rtl;
         let mut tops = vec![flow.y + spacing; grid.rows.len() + 1];
         let mut placed: Vec<Placed> = Vec::with_capacity(grid.cells.len());
         // Bottoms of cells by the last row they cover.
@@ -85,6 +86,7 @@ impl Layouter<'_> {
             while let Some(cell) = cells.next_if(|c| c.row == index) {
                 let left = lefts[cell.column];
                 let width = lefts[cell.column + cell.columns] - spacing - left;
+                let left = if is_rtl { flow.mirrored(left, width) } else { left };
                 self.add_anchor(cell.node, top);
                 let from = self.mark();
                 let height = self.place_box(cell.node, self.styles.get(cell.node), (left, top), width, flow.width);
@@ -103,7 +105,8 @@ impl Layouter<'_> {
             tops[index + 1] = bottom + spacing;
             if let (Some((node, start)), Some(style)) = (start, row_style) {
                 let width = lefts[lefts.len() - 1] - spacing - lefts[0];
-                self.end_box(start, node, style, Rect::new(lefts[0], top, width, bottom - top));
+                let left = if is_rtl { flow.mirrored(lefts[0], width) } else { lefts[0] };
+                self.end_box(start, node, style, Rect::new(left, top, width, bottom - top));
             }
         }
         for cell in placed {

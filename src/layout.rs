@@ -51,6 +51,8 @@ pub enum ItemKind {
         size: f32,
         color: Color,
         face: Face,
+        /// Whether it goes from right to left.
+        rtl: bool,
         underline: bool,
         strike: bool,
     },
@@ -140,7 +142,7 @@ struct Container {
 }
 
 /// How much output there was at some point, to move what came after it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Mark {
     items: usize,
     overlays: usize,

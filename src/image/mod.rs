@@ -134,8 +134,9 @@ impl Image {
     }
 }
 
-/// Damaged files make some decoders panic, which must not reach the browser.
-fn survive<T>(decode: impl FnOnce() -> Option<T>) -> Option<T> {
+/// Damaged files make some decoders panic, which must not reach the browser. This
+/// is also for fonts.
+pub fn survive<T>(decode: impl FnOnce() -> Option<T>) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok().flatten()
 }
 

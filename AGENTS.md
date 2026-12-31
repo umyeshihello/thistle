@@ -25,7 +25,8 @@ Reference numbers, from a 2.5 GHz Xeon E5-2680 v3 in December 2026:
 |---|---|
 | Parse the HTML of Wikipedia's Rust article (1 MB) | 28 ms |
 | Compute its styles | 30 ms |
-| Lay it out again (7,700 items) | 8 ms |
+| Lay it out again (7,700 items) | 11 ms |
+| Lay out the Arabic article about cats again (5,600 items) | 57 ms |
 | Redraw it at 1920 × 1080 | 6 ms |
 | RAM with a simple page | 25 MB |
 | RAM with Wikipedia's Cat article | 30 MB |
@@ -99,10 +100,11 @@ net → html → dom → style → layout → canvas
 | User interface | `browser`, `page`, `editor`, `field`, `selection` | Runs without a window, so tests can drive it |
 | Background work | `loader`, `pool` | Connects the engine to the network and to threads |
 | Engine | `html`, `dom`, `css`, `style`, `layout`, `images`, `form` | Never performs I/O or starts threads |
-| Basics | `net`, `url`, `image`, `font`, `canvas`, `memory` | Know nothing about pages |
+| Basics | `net`, `url`, `image`, `font`, `bidi`, `canvas`, `memory` | Know nothing about pages |
 
-Lower layers do not use higher ones. The one exception today is `editor`, which
-takes its `Key` type from `browser`. Do not add others.
+Lower layers do not use higher ones. There are two exceptions today: `editor`
+takes its `Key` type from `browser`, and `font` takes `FontFace` from `css` and
+asks `bidi`, which also knows the document, about directions. Do not add others.
 
 ### Where things go
 
@@ -116,6 +118,8 @@ takes its `Key` type from `browser`. Do not add others.
 - **An image format**: its own file in `image/`, recognized in `image/mod.rs`,
   with samples in `tests/images`. If it can be animated, it also has a `Painter`
   for `image/animation.rs`, with samples in `tests/animations`.
+- **Anything with a left and a right side** has to work in both directions. Check
+  `Style::rtl`, or `Flow::rtl` for the block that something is in.
 - **A kind of background work**: a `Task` and an `Event` in `loader.rs`.
 
 ### Files

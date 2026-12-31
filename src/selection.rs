@@ -1,5 +1,6 @@
 //! Selecting text on a page.
 
+use crate::bidi;
 use crate::dom::{Document, Span};
 use crate::editor::word_at;
 use crate::font::Fonts;
@@ -42,9 +43,8 @@ impl Position {
         // The line comes first, then what is closest on it.
         let closest = spans(layout).min_by(|a, b| key(a.1).partial_cmp(&key(b.1)).unwrap_or(std::cmp::Ordering::Equal));
         let (index, item, span) = closest?;
-        let ItemKind::Text { face, size, .. } = item.kind else { return None };
-        let text = doc.str(span);
-        let offset = fonts.offset_at(face, (x - item.rect.x) / size, text.char_indices(), text.len());
+        let ItemKind::Text { face, size, rtl, .. } = item.kind else { return None };
+        let offset = fonts.offset_at(bidi::run(doc, item.node, span, face, size, rtl), x - item.rect.x);
         Some(Position { item: index, offset: span.start + offset as u32 })
     }
 }
@@ -114,7 +114,7 @@ impl Selection {
             let (Some(range), Some(span)) = (self.range_in(i, item), span(item)) else { continue };
             if let Some(previous) = previous {
                 let (a, b) = (previous.rect, item.rect);
-                let same_row = b.y < a.y + a.h && a.y < b.y + b.h && b.x >= a.x + a.w;
+                let same_row = b.y < a.y + a.h && a.y < b.y + b.h && (b.x >= a.x + a.w || a.x >= b.x + b.w);
                 match gap {
                     Gap::None => {}
                     Gap::Space => out.push(' '),

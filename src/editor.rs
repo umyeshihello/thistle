@@ -1,5 +1,6 @@
 //! Text editing, shared by the address bar and form fields.
 
+use crate::bidi::is_rtl;
 use crate::browser::Key;
 use std::ops::Range;
 
@@ -44,6 +45,14 @@ impl Editor {
         let previous = self.text[..self.cursor].chars().next_back().map_or(0, char::len_utf8);
         let next = self.text[self.cursor..].chars().next().map_or(0, char::len_utf8);
         let selection = self.selection();
+        // The arrows go where they point to, also in text from right to left.
+        let around = [self.text[..self.cursor].chars().next_back(), self.text[self.cursor..].chars().next()];
+        let is_rtl = around.into_iter().flatten().any(is_rtl);
+        let key = match key {
+            Key::Left if is_rtl => &Key::Right,
+            Key::Right if is_rtl => &Key::Left,
+            key => key,
+        };
         // Without Shift, the arrow keys first collapse the selection.
         let collapse = !selection.is_empty() && !shift;
         match key {
@@ -104,6 +113,19 @@ mod tests {
         e.key(&Key::SelectAll, false);
         assert!(e.key(&Key::Text("new".into()), false));
         assert_eq!((e.text.as_str(), e.cursor), ("new", 3));
+    }
+
+    #[test]
+    fn arrows_in_rtl_text() {
+        let mut e = Editor::new("אב".into());
+        e.key(&Key::Left, false);
+        assert_eq!(e.cursor, 4, "already at the left end");
+        e.key(&Key::Right, false);
+        assert_eq!(e.cursor, 2);
+        e.key(&Key::Right, true);
+        assert_eq!(e.selection(), 0..2);
+        e.key(&Key::Left, false);
+        assert_eq!(e.cursor, 2);
     }
 
     #[test]

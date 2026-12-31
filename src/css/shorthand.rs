@@ -1,8 +1,10 @@
 //! Parsing whole declarations, most of which can set several properties.
 
 use super::background;
+use super::font_face::Families;
 use super::property::{Keyword, Property, Unit, Value};
 use super::tokenizer::{Token, Tokenizer};
+use std::sync::Arc;
 
 pub type Longhands = Vec<(Property, Value)>;
 
@@ -82,9 +84,11 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
         "border-color" => COLORS,
         "border" => BORDER,
         "border-top" => &[BorderTopWidth, BorderTopStyle, BorderTopColor],
-        "border-right" | "border-inline-end" => &[BorderRightWidth, BorderRightStyle, BorderRightColor],
+        "border-inline-start" => &[BorderStartWidth, BorderStartStyle, BorderStartColor],
+        "border-inline-end" => &[BorderEndWidth, BorderEndStyle, BorderEndColor],
+        "border-right" => &[BorderRightWidth, BorderRightStyle, BorderRightColor],
         "border-bottom" => &[BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
-        "border-left" | "border-inline-start" => &[BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
+        "border-left" => &[BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
         "background" => &[
             BackgroundColor,
             BackgroundImage,
@@ -116,17 +120,13 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
         "-webkit-mask-image" => &[MaskImage],
         "text-decoration-line" => &[TextDecoration],
         "overflow-x" | "overflow-y" => &[Overflow],
-        // Logical names, for left-to-right text.
-        "margin-inline" => &[MarginLeft, MarginRight],
+        "margin-inline" => &[MarginStart, MarginEnd],
+        "inset-inline" => &[InsetStart, InsetEnd],
         "margin-block" => &[MarginTop, MarginBottom],
-        "margin-inline-start" => &[MarginLeft],
-        "margin-inline-end" => &[MarginRight],
         "margin-block-start" => &[MarginTop],
         "margin-block-end" => &[MarginBottom],
-        "padding-inline" => &[PaddingLeft, PaddingRight],
+        "padding-inline" => &[PaddingStart, PaddingEnd],
         "padding-block" => &[PaddingTop, PaddingBottom],
-        "padding-inline-start" => &[PaddingLeft],
-        "padding-inline-end" => &[PaddingRight],
         "padding-block-start" => &[PaddingTop],
         "padding-block-end" => &[PaddingBottom],
         _ => return Property::from_css(name).map(Property::alone),
@@ -196,16 +196,47 @@ fn border(css: &str, longhands: &[Property]) -> Option<Longhands> {
     Some(longhands.iter().enumerate().map(|(i, p)| (*p, one[i % 3].1.clone())).collect())
 }
 
-/// Only the difference between monospaced and other fonts matters.
+/// The names of a list of families, in lowercase. Those without quotes can
+/// consist of several words.
+pub fn family_names(css: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    for token in Tokenizer::new(css).chain([Token::Delim(',')]) {
+        match token {
+            Token::Ident(word) | Token::String(word) => words.push(word.to_ascii_lowercase()),
+            Token::Delim(',') if !words.is_empty() => names.push(std::mem::take(&mut words).join(" ")),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Families can be web fonts. Of all others, only the difference between
+/// monospaced and other fonts matters.
 fn font_family(css: &str) -> Option<Value> {
-    let mut families = Tokenizer::new(css).filter_map(|token| match token {
-        Token::Ident(name) | Token::String(name) => Some(name.to_ascii_lowercase()),
-        _ => None,
-    });
-    let first = families.next()?;
-    let mono = ["mono", "courier", "consolas", "menlo"].iter().any(|m| first.contains(m))
-        || families.any(|name| name == "monospace");
-    Some(Value::Keyword(if mono { Keyword::Monospace } else { Keyword::Normal }))
+    const GENERIC: [&str; 10] = [
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "ui-monospace",
+        "ui-sans-serif",
+        "ui-serif",
+        "math",
+    ];
+    let names = family_names(css);
+    let first = names.first()?;
+    let is_mono = ["mono", "courier", "consolas", "menlo"].iter().any(|m| first.contains(m))
+        || names.iter().any(|name| name == "monospace");
+    // What comes after a generic family is never used.
+    let names: Vec<Box<str>> =
+        names.into_iter().take_while(|n| !GENERIC.contains(&n.as_str())).map(Into::into).collect();
+    if names.is_empty() {
+        return Some(Value::Keyword(if is_mono { Keyword::Monospace } else { Keyword::Normal }));
+    }
+    Some(Value::Families(Arc::new(Families { names, is_mono })))
 }
 
 /// `font: [style weight ...] size[/line-height] family`
@@ -413,7 +444,9 @@ mod tests {
         let font = parse("font", "italic small-caps bold 12px/1.5 Menlo, serif").unwrap();
         assert!(font.contains(&(FontWeight, Value::Keyword(Keyword::Bold))));
         assert!(font.contains(&(LineHeight, Value::Number(1.5))));
-        assert!(font.contains(&(FontFamily, Value::Keyword(Keyword::Monospace))));
+        let is_mono =
+            |v: &Value| *v == Value::Keyword(Keyword::Monospace) || matches!(v, Value::Families(f) if f.is_mono);
+        assert!(font.iter().any(|(property, value)| *property == FontFamily && is_mono(value)));
         assert_eq!(parse("flex", "1").unwrap()[2].1, px(0.0));
         assert_eq!(parse("flex", "none").unwrap()[1].1, Value::Number(0.0));
         assert_eq!(parse("text-decoration", "underline dotted red").unwrap()[0].1, Value::Keyword(Keyword::Underline));

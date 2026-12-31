@@ -1,16 +1,20 @@
 //! Filling a column with lines of inline content, around floats.
 
 use super::{Gap, Item, ItemKind, Layouter, Mark, Text, shift_items};
+use crate::bidi;
 use crate::canvas::{Color, Rect, TRANSPARENT};
 use crate::dom::{NodeId, Span};
-use crate::font::{ASCENT, DESCENT, Face};
+use crate::font::{ASCENT, Context, DESCENT, Face, Run, split_directions};
 use crate::form::{self, Control};
-use crate::style::{Align, Display, Marker, Position, Side, Style, Vertical};
+use crate::style::{Align, Display, Embedding, Marker, Position, Side, Style, Vertical};
+use unicode_bidi::Level;
 
 /// A piece of a line that is never broken up.
 struct Fragment {
     node: NodeId,
     content: Content,
+    /// Relative to the start of the line, once that is complete.
+    x: f32,
     width: f32,
     /// Width of the space before it, which disappears at the start of a line.
     space: f32,
@@ -43,6 +47,7 @@ impl Fragment {
         Fragment {
             node,
             content,
+            x: 0.0,
             width,
             space: 0.0,
             lead: 0.0,
@@ -53,6 +58,25 @@ impl Fragment {
             raise: style.raise,
             background: TRANSPARENT,
             hidden: style.is_hidden(),
+        }
+    }
+
+    /// A part of its text.
+    fn part(&self, span: Span, is_rtl: bool, gap: Gap) -> Fragment {
+        let mut content = Content::Box { items: Vec::new(), from: Mark::default(), to: Mark::default() };
+        if let Content::Item(mut kind) = self.content {
+            if let ItemKind::Text { text, rtl, .. } = &mut kind {
+                (*text, *rtl) = (Text::Document(span), is_rtl);
+            }
+            content = Content::Item(kind);
+        }
+        Fragment { content, gap, ..*self }
+    }
+
+    fn text_span(&self) -> Option<Span> {
+        match self.content {
+            Content::Item(ItemKind::Text { text: Text::Document(span), .. }) => Some(span),
+            _ => None,
         }
     }
 
@@ -88,6 +112,8 @@ pub struct Flow {
     waiting: Vec<NodeId>,
 
     align: Align,
+    /// Whether the block goes from right to left.
+    pub rtl: bool,
     /// The least extent of a line, from the style of the block.
     pub strut: (f32, f32),
     line: Vec<Fragment>,
@@ -116,7 +142,8 @@ impl Flow {
             floats: Vec::new(),
             floated: Vec::new(),
             waiting: Vec::new(),
-            align: Align::Left,
+            align: Align::Start,
+            rtl: false,
             strut: (0.0, 0.0),
             line: Vec::new(),
             line_left: left,
@@ -129,6 +156,11 @@ impl Flow {
             background: TRANSPARENT,
             marker: None,
         }
+    }
+
+    /// The left side of something in a column that is turned around.
+    pub fn mirrored(&self, x: f32, width: f32) -> f32 {
+        2.0 * self.left + self.width - x - width
     }
 
     pub fn add_margin(&mut self, margin: f32) {
@@ -270,7 +302,7 @@ impl Layouter<'_> {
             return;
         }
         let side = |i: usize| style.margin[i].map_or(0.0, |m| m.of(flow.width)) + style.frame(i, flow.width);
-        let (before, after) = (side(3), side(1));
+        let (before, after) = if style.rtl { (side(1), side(3)) } else { (side(3), side(1)) };
         let background = flow.background;
         if style.background != TRANSPARENT {
             flow.background = style.background;
@@ -325,16 +357,16 @@ impl Layouter<'_> {
         let (text, width) = match style.marker {
             Marker::Number => {
                 let number = self.list_number(id);
-                (Text::Number(number), self.fonts.width(Face::Regular, style.size, &format!("{number}. ")))
+                (Text::Number(number), self.fonts.width(Face::REGULAR, style.size, &format!("{number}. ")))
             }
             _ if self.doc.tag(id) == "summary" => {
                 let is_open = self.doc.parent(id).is_some_and(|p| self.doc.attr(p, "open").is_some());
                 let arrow = if is_open { "▾" } else { "▸" };
-                (Text::Static(arrow), self.fonts.width(Face::Regular, style.size, "▸ "))
+                (Text::Static(arrow), self.fonts.width(Face::REGULAR, style.size, "▸ "))
             }
-            _ => (Text::Static("•"), self.fonts.width(Face::Regular, style.size, "• ")),
+            _ => (Text::Static("•"), self.fonts.width(Face::REGULAR, style.size, "• ")),
         };
-        let plain = Style { bold: false, italic: false, mono: false, ..style.clone() };
+        let plain = Style { weight: 400, italic: false, mono: false, web_fonts: 0, ..style.clone() };
         flow.marker = Some((id, text_kind(text, &plain), width));
     }
 
@@ -415,16 +447,30 @@ impl Layouter<'_> {
             return;
         }
         let text = self.doc.str(span);
-        let width = self.fonts.width(style.face(), style.size, text);
+        let width = self.text_width(id, span, style);
         if width <= flow.width || !style.wrap {
             self.place_text(flow, id, Text::Document(span), width, style);
             return;
         }
         // Too long for any line, so break it between characters.
+        let mut advances = Vec::with_capacity(text.len());
+        for (part, rtl) in split_directions(text) {
+            let at = |offset: usize| span.start + offset as u32;
+            let run = bidi::run(
+                self.doc,
+                id,
+                Span { start: at(part.start), end: at(part.end) },
+                style.face(),
+                style.size,
+                rtl,
+            );
+            self.fonts.each_char(run, |i, width| {
+                advances.push((at(part.start + i), width * style.size));
+                true
+            });
+        }
         let (mut start, mut width) = (span.start, 0.0);
-        for (i, c) in text.char_indices() {
-            let advance = self.fonts.advance(style.face(), c) * style.size;
-            let end = span.start + i as u32;
+        for (end, advance) in advances {
             if width + advance > flow.width && end > start {
                 self.place_text(flow, id, Text::Document(Span { start, end }), width, style);
                 flow.can_break = true;
@@ -433,6 +479,22 @@ impl Layouter<'_> {
             width += advance;
         }
         self.place_text(flow, id, Text::Document(Span { start, end: span.end }), width, style);
+    }
+
+    /// The width of a part of a text node. Its letters can be joined to those
+    /// next to it.
+    pub(super) fn text_width(&mut self, id: NodeId, span: Span, style: &Style) -> f32 {
+        let (doc, face, size) = (self.doc, style.face(), style.size);
+        let text = doc.str(span);
+        if text.is_ascii() {
+            return self.fonts.run_width(Run { text, face, size, rtl: false, context: Context::default() });
+        }
+        let mut width = 0.0;
+        for (part, rtl) in split_directions(text) {
+            let part = Span { start: span.start + part.start as u32, end: span.start + part.end as u32 };
+            width += self.fonts.run_width(bidi::run(doc, id, part, face, size, rtl));
+        }
+        width
     }
 
     fn place_text(&mut self, flow: &mut Flow, id: NodeId, text: Text, width: f32, style: &Style) {
@@ -565,21 +627,44 @@ impl Layouter<'_> {
         let baseline = flow.y + ascent;
         self.baseline = Some(baseline);
         let free = (flow.line_limit - flow.line_width).max(0.0);
-        let mut x = flow.line_left
+        let start = flow.line_left
             + match flow.align {
-                Align::Left => 0.0,
                 Align::Center | Align::CenterAll => free / 2.0,
+                Align::Left => 0.0,
                 Align::Right => free,
+                Align::Start => {
+                    if flow.rtl {
+                        free
+                    } else {
+                        0.0
+                    }
+                }
+                Align::End => {
+                    if flow.rtl {
+                        0.0
+                    } else {
+                        free
+                    }
+                }
             };
         if let Some((node, kind, width)) = flow.marker.take() {
-            let size = if let ItemKind::Text { size, .. } = kind { size } else { 0.0 };
-            self.push(text_rect(flow.line_left - width, baseline, width, size), node, kind, Gap::None);
+            let ItemKind::Text { size, .. } = kind else { unreachable!("markers are text") };
+            let x = if flow.rtl {
+                flow.line_left + flow.line_limit + self.fonts.advance(Face::REGULAR, ' ') * size
+            } else {
+                flow.line_left - width
+            };
+            self.push(text_rect(x, baseline, width, size), node, kind, Gap::None);
         }
         let first = self.out.items.len();
+        let is_mixed = flow.rtl || flow.line.iter().any(|f| self.has_rtl(f));
+        if is_mixed {
+            flow.line = self.reorder(std::mem::take(&mut flow.line), flow.rtl);
+        } else {
+            place_in_order(&mut flow.line);
+        }
         for f in flow.line.drain(..) {
-            x += f.space + f.lead;
-            let left = x;
-            x += f.width;
+            let left = start + f.x;
             let kind = match f.content {
                 Content::Box { mut items, from, to } => {
                     let dy = baseline - f.ascent;
@@ -603,7 +688,7 @@ impl Layouter<'_> {
                 ItemKind::Text { size, .. } => text_rect(left, baseline - f.raise, f.width, size),
                 _ => Rect::new(left, baseline - f.ascent, f.width, f.ascent + f.descent),
             };
-            if f.lead == 0.0 && self.extend_last(first, f.node, kind, x) {
+            if !is_mixed && f.lead == 0.0 && self.extend_last(first, f.node, kind, left + f.width) {
                 continue;
             }
             if f.background != TRANSPARENT {
@@ -613,6 +698,127 @@ impl Layouter<'_> {
         }
         flow.line_width = 0.0;
         flow.y += ascent + descent;
+    }
+
+    fn has_rtl(&self, fragment: &Fragment) -> bool {
+        let text = fragment.text_span().map(|span| self.doc.str(span));
+        self.styles.get(fragment.node).rtl || text.is_some_and(bidi::has_rtl)
+    }
+
+    /// Finds the places of the fragments of a line whose text goes in several
+    /// directions, or from right to left. They stay in the order in which they
+    /// are read, but can get split where the direction changes.
+    ///
+    /// Strictly speaking, a whole paragraph should be looked at, but the only
+    /// thing it can change is where numbers and punctuation at the start of a
+    /// line belong to.
+    fn reorder(&mut self, line: Vec<Fragment>, rtl: bool) -> Vec<Fragment> {
+        // The text of the line, with characters that say what elements do.
+        let mut text = String::new();
+        let mut open: Vec<(NodeId, &str)> = Vec::new();
+        let mut places = Vec::with_capacity(line.len());
+        for f in &line {
+            let around = self.embeddings(f.node);
+            let same = open.iter().zip(&around).take_while(|(a, (b, ..))| a.0 == *b).count();
+            open.drain(same..).rev().for_each(|(_, end)| text += end);
+            let space = text.len();
+            if f.space > 0.0 {
+                text.push(' ');
+            }
+            for (node, start, end) in around.into_iter().skip(same) {
+                text += start;
+                open.push((node, end));
+            }
+            let start = text.len();
+            match f.content {
+                Content::Item(ItemKind::Text { text: Text::Document(span), .. }) => text += self.doc.str(span),
+                Content::Item(ItemKind::Text { text: Text::Static(name), .. }) => text += name,
+                _ => text.push('\u{fffc}'),
+            }
+            places.push((space, start..text.len()));
+        }
+        let levels = bidi::levels(&text, rtl);
+
+        // What is next to each other, including empty space.
+        let mut parts: Vec<(Level, f32, Option<Fragment>)> = Vec::with_capacity(line.len());
+        for (f, (space, range)) in line.into_iter().zip(places) {
+            let first = levels[range.start];
+            let joined = parts.last_mut().filter(|(level, _, last)| {
+                let is_near = last.as_ref().filter(|last| last.node == f.node).and_then(Fragment::text_span);
+                let is_near = is_near.zip(f.text_span()).is_some_and(|(a, b)| b.start.wrapping_sub(a.end) <= 1);
+                is_near && f.lead == 0.0 && *level == first && (f.space == 0.0 || levels[space] == first)
+            });
+            let is_joined = joined.is_some();
+            if let Some((_, width, _)) = joined {
+                *width += f.space;
+            } else {
+                let before = parts.last().map_or(first, |p| p.0);
+                if f.space > 0.0 {
+                    parts.push((levels[space], f.space, None));
+                }
+                if f.lead != 0.0 {
+                    parts.push((before.min(first), f.lead, None));
+                }
+            }
+            let Some(span) = f.text_span() else {
+                parts.push((first, f.width, Some(f)));
+                continue;
+            };
+            let style = self.styles.get(f.node);
+            let is_whole = levels[range.clone()].iter().all(|l| *l == first);
+            for (i, part) in bidi::same_level(&levels[range.clone()]).enumerate() {
+                let level = levels[range.start + part.start];
+                let part = Span { start: span.start + part.start as u32, end: span.start + part.end as u32 };
+                let run = bidi::run(self.doc, f.node, part, style.face(), style.size, level.is_rtl());
+                let part_width = if is_whole { f.width } else { self.fonts.run_width(run) };
+                if i == 0
+                    && is_joined
+                    && let Some((_, width, Some(last))) = parts.last_mut()
+                    && let Content::Item(ItemKind::Text { text: Text::Document(span), .. }) = &mut last.content
+                {
+                    *width += part_width;
+                    span.end = part.end;
+                } else {
+                    let gap = if i == 0 { f.gap } else { Gap::None };
+                    parts.push((level, part_width, Some(f.part(part, level.is_rtl(), gap))));
+                }
+            }
+        }
+
+        let levels: Vec<Level> = parts.iter().map(|p| p.0).collect();
+        let mut lefts = vec![0.0; parts.len()];
+        let mut x = 0.0;
+        for i in bidi::visual_order(&levels) {
+            lefts[i] = x;
+            x += parts[i].1;
+        }
+        let placed = parts.into_iter().zip(lefts);
+        placed.filter_map(|((_, width, f), x)| Some(Fragment { x, width, ..f? })).collect()
+    }
+
+    /// The inline elements around a node that have a direction of their own,
+    /// from the outside, with the characters that do the same in plain text
+    /// (CSS Writing Modes section 2.2).
+    fn embeddings(&self, node: NodeId) -> Vec<(NodeId, &'static str, &'static str)> {
+        let mut found = Vec::new();
+        for id in self.doc.ancestors(node).filter(|id| *id != node) {
+            let style = self.styles.get(id);
+            if style.display != Display::Inline {
+                break;
+            }
+            let characters = match (style.embedding, style.rtl) {
+                (Embedding::None, _) => continue,
+                (Embedding::Embed, false) => ("\u{202a}", "\u{202c}"),
+                (Embedding::Embed, true) => ("\u{202b}", "\u{202c}"),
+                (Embedding::Isolate, false) => ("\u{2066}", "\u{2069}"),
+                (Embedding::Isolate, true) => ("\u{2067}", "\u{2069}"),
+                (Embedding::Override, false) => ("\u{2066}\u{202d}", "\u{202c}\u{2069}"),
+                (Embedding::Override, true) => ("\u{2067}\u{202e}", "\u{202c}\u{2069}"),
+            };
+            found.push((id, characters.0, characters.1));
+        }
+        found.reverse();
+        found
     }
 
     /// Joins words of the same text node on one line into one item.
@@ -642,9 +848,18 @@ impl Layouter<'_> {
     }
 }
 
+/// Finds the places of fragments that go from left to right.
+fn place_in_order(line: &mut [Fragment]) {
+    let mut right = 0.0;
+    for f in line {
+        f.x = right + f.space + f.lead;
+        right = f.x + f.width;
+    }
+}
+
 fn text_kind(text: Text, style: &Style) -> ItemKind {
     let Style { size, color, underline, strike, .. } = *style;
-    ItemKind::Text { text, size, color, face: style.face(), underline, strike }
+    ItemKind::Text { text, size, color, face: style.face(), rtl: style.rtl, underline, strike }
 }
 
 fn text_rect(x: f32, baseline: f32, width: f32, size: f32) -> Rect {

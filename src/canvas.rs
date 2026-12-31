@@ -1,6 +1,7 @@
 //! Drawing into a buffer of `0x00RRGGBB` pixels.
 
-use crate::font::{Face, Fonts};
+use crate::bidi::Line;
+use crate::font::{Face, Fonts, Run};
 use crate::image::Bitmap;
 
 /// The lowest three bytes are red, green and blue. The highest is how
@@ -159,25 +160,38 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws one line of text and returns the x position after it.
-    pub fn text(&mut self, fonts: &mut Fonts, at: (f32, f32), face: Face, size: f32, color: Color, text: &str) -> f32 {
-        let (mut x, baseline) = (at.0, at.1.round() as i32);
-        if size < 1.0 {
-            return x;
+    /// Draws one line of text that is not part of a page.
+    pub fn text(&mut self, fonts: &mut Fonts, at: (f32, f32), face: Face, size: f32, color: Color, text: &str) {
+        let line = Line::new(fonts, face, size, text, false);
+        self.line(fonts, at, color, &line);
+    }
+
+    pub fn line(&mut self, fonts: &mut Fonts, (x, y): (f32, f32), color: Color, line: &Line) {
+        line.runs().for_each(|(left, run)| self.run(fonts, (x + left, y), color, run));
+    }
+
+    /// Draws text that goes in one direction. `at` is the left end of the
+    /// baseline.
+    pub fn run(&mut self, fonts: &mut Fonts, at: (f32, f32), color: Color, run: Run) {
+        if run.size < 1.0 {
+            return;
         }
-        for c in text.chars() {
-            if x >= self.clip[2] as f32 {
-                break;
+        let mut places = Vec::with_capacity(run.text.len());
+        fonts.place(run, &mut places);
+        let right = self.clip[2] as f32;
+        for place in places {
+            let x = at.0 + place.x * run.size;
+            if x - run.size >= right {
+                continue;
             }
-            if let Some(glyph) = fonts.glyph(face, c, size) {
+            let top = at.1.round() as i32 - (place.y * run.size).round() as i32;
+            if let Some(glyph) = fonts.image(place, run.size) {
                 let left = x.round() as i32 + glyph.left;
                 for (row, coverage) in glyph.coverage.chunks_exact(glyph.width).enumerate() {
-                    self.blend_row(left, baseline + glyph.top + row as i32, coverage, color);
+                    self.blend_row(left, top + glyph.top + row as i32, coverage, color);
                 }
             }
-            x += fonts.advance(face, c) * size;
         }
-        x
     }
 
     fn blend_row(&mut self, left: i32, y: i32, coverage: &[u8], color: Color) {
@@ -268,7 +282,7 @@ mod tests {
         canvas.fill(Rect::new(3.0, 3.0, 1e9, 1e9), 2);
         canvas.set_clip(Rect::new(1.0, 1.0, 1.0, 1.0));
         canvas.fill(Rect::new(0.0, 0.0, 4.0, 4.0), 3);
-        canvas.text(&mut Fonts::default(), (-9.0, 2.0), Face::Bold, 30.0, 3, "HHH");
+        canvas.text(&mut Fonts::default(), (-9.0, 2.0), Face::BOLD, 30.0, 3, "HHH");
         assert_eq!(pixels, [1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     }
 

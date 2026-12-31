@@ -47,13 +47,15 @@ for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
 | `css` | CSS parsing: syntax, selectors, properties, media queries |
 | `style` | The cascade: which rules apply to an element, and its resulting style. `ua.css` has the defaults. |
 | `layout` | Block, inline, float, flexbox, table, image and positioned layout, one file each |
-| `canvas`, `font` | Drawing pixels and text |
+| `canvas`, `font` | Drawing pixels and text, joining letters, and the fonts of pages |
+| `bidi` | Text from right to left, alone or mixed with other text (UAX #9) |
 | `editor`, `field`, `selection` | Editing text fields and selecting page text |
 | `form`, `page`, `browser` | Forms, navigation, history and input |
 | `main.rs` | The only part that knows about windows |
 
 Libraries are used only for TLS (`rustls`), opening a window (`winit`,
-`softbuffer`), the clipboard (`arboard`), reading font files (`ab_glyph`, `memmap2`)
+`softbuffer`), the clipboard (`arboard`), fonts (`harfrust`, `wuff`,
+`ab_glyph_rasterizer`, `memmap2`), the order of right-to-left text (`unicode-bidi`)
 and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weezl`,
 `re_rav1d`, `resvg`).
 
@@ -79,6 +81,17 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weez
 - **Not supported yet**: colour profiles, HDR, AVIF images made of a grid, and more
   than one background image.
 
+## Text
+
+- Arabic, Hebrew and other text from right to left, also mixed with text in the
+  other direction. `dir`, `<bdi>`, `<bdo>`, `direction`, `unicode-bidi` and
+  logical properties such as `margin-inline-start` work, and lists, tables,
+  flexbox, form fields and text selection follow the direction.
+- Letters are joined, stacked and combined by the rules in the fonts.
+- `@font-face` with WOFF2, WOFF, TrueType and OpenType files, variable weights
+  and `unicode-range`. A font is only loaded if the page has text for it, and
+  the text is readable in another font until then.
+
 ## CSS support
 
 - **Syntax**: error recovery as in CSS Syntax Level 3, so broken rules are
@@ -95,7 +108,9 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weez
 ## Limitations
 
 - No cookies, downloads or file uploads.
-- Right-to-left text is drawn left to right, and Arabic letters are not joined.
+- In lines that mix directions, numbers and punctuation at the start of a
+  wrapped line do not take the text of the line before into account.
+- Of web fonts, `local()`, `font-stretch` and `font-feature-settings` are ignored.
 - Host names must be ASCII. Pages must be UTF-8 or windows-1252.
 - Pages cannot be scrolled sideways, so `white-space: pre` wraps.
 

@@ -2,8 +2,8 @@
 //! resolved to device pixels and keywords turned into types.
 
 use crate::canvas::{Color, TRANSPARENT};
-use crate::css::{Keyword, Property, Sum, Unit, Value};
-use crate::font::{ASCENT, DESCENT, Face};
+use crate::css::{Families, Keyword, Property, Sum, Unit, Value};
+use crate::font::{ASCENT, Base, DESCENT, Face};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,11 +39,25 @@ pub enum Side {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Align {
+    /// Depends on the direction.
+    Start,
+    End,
     Left,
     Center,
     Right,
     /// Centres blocks too.
     CenterAll,
+}
+
+/// How the text of an inline element fits in with other directions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Embedding {
+    None,
+    Embed,
+    /// Does not affect what is around it.
+    Isolate,
+    /// Everything goes in its direction, whatever the letters are.
+    Override,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,9 +141,17 @@ pub struct Style {
     // Inherited properties.
     pub size: f32,
     pub color: Color,
-    pub bold: bool,
+    /// From 1 to 1000. 400 is normal.
+    pub weight: u16,
     pub italic: bool,
     pub mono: bool,
+    /// The names of fonts that the page may have.
+    pub families: Option<Arc<Families>>,
+    /// The number of these in the page's `FontSet`, which follows from the
+    /// other properties.
+    pub web_fonts: u16,
+    /// Whether text goes from right to left.
+    pub rtl: bool,
     pub line_height: LineHeight,
     pub align: Align,
     /// Whether spaces and line breaks in the source are kept.
@@ -152,6 +174,7 @@ pub struct Style {
     /// Because of `opacity: 0` here or further up.
     pub transparent: bool,
 
+    pub embedding: Embedding,
     pub display: Display,
     pub position: Position,
     pub float: Option<Side>,
@@ -229,11 +252,14 @@ impl Style {
         Style {
             size: font_size,
             color: 0,
-            bold: false,
+            weight: 400,
             italic: false,
             mono: false,
+            families: None,
+            web_fonts: 0,
+            rtl: false,
             line_height: LineHeight::Normal,
-            align: Align::Left,
+            align: Align::Start,
             keep_spaces: false,
             keep_lines: false,
             wrap: true,
@@ -247,6 +273,7 @@ impl Style {
             strike: false,
             raise: 0.0,
             transparent: false,
+            embedding: Embedding::None,
             display: Display::Inline,
             position: Position::Static,
             float: None,
@@ -295,9 +322,12 @@ impl Style {
         // in boxes that are not part of its lines.
         Style {
             color: self.color,
-            bold: self.bold,
+            weight: self.weight,
             italic: self.italic,
             mono: self.mono,
+            families: self.families.clone(),
+            web_fonts: self.web_fonts,
+            rtl: self.rtl,
             line_height: self.line_height,
             align: self.align,
             keep_spaces: self.keep_spaces,
@@ -318,12 +348,13 @@ impl Style {
     }
 
     pub fn face(&self) -> Face {
-        match self {
-            Style { mono: true, .. } => Face::Mono,
-            Style { bold: true, .. } => Face::Bold,
-            Style { italic: true, .. } => Face::Italic,
-            _ => Face::Regular,
-        }
+        let base = match self {
+            Style { mono: true, .. } => Base::Mono,
+            Style { weight: 600.., .. } => Base::Bold,
+            Style { italic: true, .. } => Base::Italic,
+            _ => Base::Regular,
+        };
+        Face::new(base, self.web_fonts)
     }
 
     /// The extent of a line above and below the baseline.
@@ -481,14 +512,28 @@ impl Style {
                 self.size = size.clamp(0.0, MAX_FONT_SIZE);
             }
             P::FontWeight => {
-                self.bold = match (keyword, number) {
-                    (Some(K::Bold | K::Bolder), _) => true,
-                    (_, Some(weight)) => weight >= 600.0,
-                    _ => false,
+                self.weight = match (keyword, number) {
+                    (Some(K::Bold), _) => 700,
+                    // CSS Fonts Level 4 section 2.2.1.
+                    (Some(K::Bolder), _) => match parent.weight {
+                        ..350 => 400,
+                        350..550 => 700,
+                        weight => weight.max(900),
+                    },
+                    (Some(K::Lighter), _) => match parent.weight {
+                        ..550 => parent.weight.min(100),
+                        550..750 => 400,
+                        _ => 700,
+                    },
+                    (_, Some(weight)) => weight.clamp(1.0, 1000.0) as u16,
+                    _ => 400,
                 }
             }
             P::FontStyle => self.italic = keyword != Some(K::Normal),
-            P::FontFamily => self.mono = keyword == Some(K::Monospace),
+            P::FontFamily => {
+                self.families = if let Value::Families(families) = value { Some(families.clone()) } else { None };
+                self.mono = keyword == Some(K::Monospace) || self.families.as_ref().is_some_and(|f| f.is_mono);
+            }
             P::LineHeight => {
                 self.line_height = match (value, length) {
                     (Value::Number(n), _) => LineHeight::Factor(*n),
@@ -498,10 +543,21 @@ impl Style {
             }
             P::TextAlign => {
                 self.align = match keyword {
-                    Some(K::Right | K::End) => Align::Right,
+                    Some(K::Left) => Align::Left,
+                    Some(K::Right) => Align::Right,
+                    Some(K::End) => Align::End,
                     Some(K::Center) => Align::Center,
                     Some(K::LegacyCenter) => Align::CenterAll,
-                    _ => Align::Left,
+                    _ => Align::Start,
+                }
+            }
+            P::Direction => self.rtl = keyword == Some(K::Rtl),
+            P::UnicodeBidi => {
+                self.embedding = match keyword {
+                    Some(K::Embed) => Embedding::Embed,
+                    Some(K::Isolate | K::Plaintext) => Embedding::Isolate,
+                    Some(K::BidiOverride | K::IsolateOverride) => Embedding::Override,
+                    _ => Embedding::None,
                 }
             }
             P::TextDecoration => {
@@ -586,6 +642,19 @@ impl Style {
             P::AlignSelf => self.align_self = distribute(keyword),
             P::RowGap => self.gap.0 = length.unwrap_or_default(),
             P::ColumnGap => self.gap.1 = length.unwrap_or_default(),
+            // Replaced by the physical ones before.
+            P::MarginStart
+            | P::MarginEnd
+            | P::PaddingStart
+            | P::PaddingEnd
+            | P::InsetStart
+            | P::InsetEnd
+            | P::BorderStartWidth
+            | P::BorderEndWidth
+            | P::BorderStartStyle
+            | P::BorderEndStyle
+            | P::BorderStartColor
+            | P::BorderEndColor => {}
         }
     }
 
@@ -631,9 +700,11 @@ impl Style {
             P::Fill => self.fill = from.fill,
             P::Stroke => self.stroke = from.stroke,
             P::FontSize => self.size = from.size,
-            P::FontWeight => self.bold = from.bold,
+            P::FontWeight => self.weight = from.weight,
             P::FontStyle => self.italic = from.italic,
-            P::FontFamily => self.mono = from.mono,
+            P::FontFamily => (self.mono, self.families) = (from.mono, from.families.clone()),
+            P::Direction => self.rtl = from.rtl,
+            P::UnicodeBidi => self.embedding = from.embedding,
             P::LineHeight => self.line_height = from.line_height,
             P::TextAlign => self.align = from.align,
             P::TextDecoration => (self.underline, self.strike) = (from.underline, from.strike),
@@ -682,6 +753,19 @@ impl Style {
             P::AlignSelf => self.align_self = from.align_self,
             P::RowGap => self.gap.0 = from.gap.0,
             P::ColumnGap => self.gap.1 = from.gap.1,
+            // Replaced by the physical ones before.
+            P::MarginStart
+            | P::MarginEnd
+            | P::PaddingStart
+            | P::PaddingEnd
+            | P::InsetStart
+            | P::InsetEnd
+            | P::BorderStartWidth
+            | P::BorderEndWidth
+            | P::BorderStartStyle
+            | P::BorderEndStyle
+            | P::BorderStartColor
+            | P::BorderEndColor => {}
         }
     }
 }

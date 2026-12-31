@@ -69,6 +69,7 @@ pub enum Kind {
     Page,
     Style,
     Image,
+    Font,
 }
 
 impl Request {
@@ -109,6 +110,7 @@ fn request_headers(request: &Request) -> Vec<(&'static str, String)> {
     let accept = match request.kind {
         Kind::Page => "text/html,text/*;q=0.9,*/*;q=0.1",
         Kind::Style => "text/css,*/*;q=0.1",
+        Kind::Font => "font/woff2,font/woff,font/ttf,font/otf,*/*;q=0.5",
         Kind::Image => "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5",
     };
     let mut headers = vec![

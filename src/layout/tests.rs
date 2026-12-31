@@ -55,7 +55,7 @@ fn wraps_lines() {
     assert!(items[1].starts_with("bbb@8,28") && items[2].contains(",28"), "{items:?}");
     assert_eq!(texts("wwwwwwwwww", 60.0), ["www", "www", "www", "w"]);
     // Room for two and a half characters, whichever font they come from.
-    let character = Fonts::default().width(Face::Regular, 16.0, "日");
+    let character = Fonts::default().width(Face::REGULAR, 16.0, "日");
     assert_eq!(texts("日本語日本語", 16.0 + 2.5 * character).len(), 3);
     assert_eq!(styled("a b c d", "body{white-space:nowrap}", 30.0).len(), 1);
 }
@@ -352,4 +352,54 @@ fn deep_nesting_fits_the_stack() {
         let height = std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join();
         assert!(height.unwrap() >= 0.0);
     }
+}
+
+#[test]
+fn text_from_right_to_left() {
+    // Everything starts on the right, and lines keep the order of the text.
+    let items = plain("<p dir=rtl>אב <b>ג</b>", "p{margin:0}");
+    let x = |item: &String| item.split(['@', ',']).nth(1).unwrap().parse::<i32>().unwrap();
+    assert!(items[0].starts_with("אב@") && items[1].starts_with("ג@"), "{items:?}");
+    assert!(x(&items[0]) > 370 && x(&items[1]) < x(&items[0]), "{items:?}");
+    // In a line from left to right, only the Hebrew words change places, and
+    // each part is one item.
+    let items = plain("<p>ab אב גד cd", "p{margin:0}");
+    let names: Vec<_> = items.iter().map(|i| i.split('@').next().unwrap().trim()).collect();
+    assert_eq!(names, ["ab", "אב גד", "cd"]);
+    assert!(x(&items[0]) == 0 && x(&items[0]) < x(&items[1]) && x(&items[1]) < x(&items[2]));
+    // Numbers after it are on its left, unless they are isolated.
+    let order = |html: &str| {
+        let items = plain(html, "p{margin:0}");
+        let mut items: Vec<_> = items.iter().map(|i| (x(i), i.split('@').next().unwrap().trim().to_string())).collect();
+        items.sort();
+        items.into_iter().map(|i| i.1).collect::<Vec<_>>().join("|")
+    };
+    assert_eq!(order("<p><span>א</span> <i>1</i> x"), "1|א|x");
+    assert_eq!(order("<p><bdi>א</bdi> <i>1</i> x"), "א|1|x");
+    assert_eq!(order("<p>a <bdo dir=rtl><b>b</b><i>c</i></bdo> d"), "a|c|b|d");
+}
+
+#[test]
+fn boxes_from_right_to_left() {
+    let css =
+        "body{direction:rtl} div,li,td{background:red;height:10px} ul{margin:0;padding:0 30px 0 0;list-style:none}";
+    let fills = |html: &str, more: &str| {
+        let items = plain(html, &format!("{css}{more}"));
+        items.into_iter().filter(|i| i.starts_with("fill")).collect::<Vec<_>>()
+    };
+    assert_eq!(fills("<div style=width:100px>", ""), ["fill@300,0,100,10"]);
+    assert_eq!(fills("<div style='width:100px;margin-right:auto'>", ""), ["fill@0,0,100,10"]);
+    assert_eq!(
+        fills("<main><div class=a></div><div class=b>", "main{display:flex;gap:5px} .a{width:50px} .b{width:20px}"),
+        ["fill@350,0,50,10", "fill@325,0,20,10"]
+    );
+    assert_eq!(fills("<ul><li>", ""), ["fill@0,0,370,10"]);
+    let cells = fills(
+        "<table><tr><td class=a><td class=b>",
+        "table{border-collapse:collapse} td{padding:0} .a{width:50px} .b{width:20px}",
+    );
+    let left = |cell: &str| cell.split(['@', ',']).nth(1).unwrap().parse::<i32>().unwrap();
+    assert!(left(&cells[0]) >= 340 && left(&cells[1]) < left(&cells[0]), "{cells:?}");
+    let items = plain("<ol><li>x", "body{direction:rtl} ol{margin:0;padding:0 30px}");
+    assert!(left(&items[0]) > 370, "the number is on the right: {items:?}");
 }

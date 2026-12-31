@@ -136,13 +136,17 @@ impl<'a> Layouter<'a> {
 
         let mut placed: Vec<(Mark, Mark, Rect)> = Vec::with_capacity(items.len());
         let mut line_height = 0.0f32;
+        // Rows from right to left are laid out as if they were not, and then
+        // turned around.
+        let start = usize::from(style.rtl);
         for item in items {
-            x += item.margins[0].unwrap_or(auto_margin);
+            x += item.margins[start].unwrap_or(auto_margin);
             let from = self.mark();
-            let height = self.flex_item(item, (x, flow.y), flow.width);
-            placed.push((from, self.mark(), Rect::new(x, flow.y, item.width, height)));
+            let left = if style.rtl { flow.mirrored(x, item.width) } else { x };
+            let height = self.flex_item(item, (left, flow.y), flow.width);
+            placed.push((from, self.mark(), Rect::new(left, flow.y, item.width, height)));
             line_height = line_height.max(height + self.vertical_margins(item, flow.width));
-            x += item.width + item.margins[1].unwrap_or(auto_margin) + gap + between;
+            x += item.width + item.margins[1 - start].unwrap_or(auto_margin) + gap + between;
         }
         if !style.wrap_items {
             line_height = line_height.max(style.outer_height(0.0, flow.width) - style.frame_height(flow.width));
@@ -179,7 +183,9 @@ impl<'a> Layouter<'a> {
             let free = available - width;
             let offset = match (item.margins, align) {
                 ([None, None], _) | (_, Distribute::Center) => free / 2.0,
-                ([None, _], _) | (_, Distribute::End) => free,
+                ([None, _], _) => free,
+                ([_, None], _) => 0.0,
+                (_, align) if (align == Distribute::End) != container.rtl => free,
                 _ => 0.0,
             };
             let x = flow.left + item.margins[0].unwrap_or(0.0) + offset;
@@ -201,7 +207,8 @@ impl<'a> Layouter<'a> {
             let style = self.styles.get(item.node);
             // The style is that of the container, whose alignment is for its
             // own box and not for this one.
-            let style = Style { align: Align::Left, ..style.clone() };
+            let style = Style { align: Align::Start, ..style.clone() };
+            flow.rtl = style.rtl;
             if let Some(span) = self.doc.text_span(item.node) {
                 self.text(&mut flow, item.node, span, &style);
             }

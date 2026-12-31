@@ -4,6 +4,7 @@
 //! declaration ends at the next ";", an invalid rule at the end of its block,
 //! and the end of the file closes whatever is still open.
 
+use super::font_face::FontFace;
 use super::index::Ancestors;
 use super::media::{MediaList, supports};
 use super::property::{Property, Value};
@@ -76,6 +77,7 @@ pub struct Stylesheet {
     pub declarations: Vec<Declaration>,
     pub media: Vec<Media>,
     pub imports: Vec<Import>,
+    pub fonts: Vec<FontFace>,
 }
 
 impl Stylesheet {
@@ -89,6 +91,13 @@ impl Stylesheet {
                 *url = Arc::new(resolved.to_string());
             }
         }
+        for url in self.fonts.iter_mut().flat_map(|f| &mut f.sources) {
+            if !is_data_url(url)
+                && let Ok(resolved) = base.join(url)
+            {
+                *url = resolved.to_string().into();
+            }
+        }
     }
 
     pub fn parse(css: &str) -> Stylesheet {
@@ -96,6 +105,7 @@ impl Stylesheet {
         sheet.parse_rules(css, None, 0);
         sheet.rules.shrink_to_fit();
         sheet.declarations.shrink_to_fit();
+        sheet.fonts.shrink_to_fit();
         sheet
     }
 
@@ -141,7 +151,8 @@ impl Stylesheet {
             "supports" if supports(prelude) => self.parse_rules(block, media, depth + 1),
             // Simplification: layers have no order of their own.
             "layer" => self.parse_rules(block, media, depth + 1),
-            // @font-face, @keyframes, @page etc.
+            "font-face" => self.fonts.extend(FontFace::parse(block).map(|face| FontFace { media, ..face })),
+            // @keyframes, @page etc.
             _ => {}
         }
     }

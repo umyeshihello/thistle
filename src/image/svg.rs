@@ -1,7 +1,7 @@
 //! SVG, drawn at exactly the size it is needed at.
 
 use super::Bitmap;
-use crate::font::{BUNDLED, Face};
+use crate::font::{BUNDLED, Base};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, Font, FontData, FontKey, FontResolver, ImageHrefResolver, Options, Resolvers, Tree};
 
@@ -94,16 +94,16 @@ impl FontResolver for BundledFonts {
             _ => false,
         });
         let face = match font {
-            _ if is_mono => Face::Mono,
-            _ if font.weight() >= 600 => Face::Bold,
-            _ if font.style() != usvg::FontStyle::Normal => Face::Italic,
-            _ => Face::Regular,
+            _ if is_mono => Base::Mono,
+            _ if font.weight() >= 600 => Base::Bold,
+            _ if font.style() != usvg::FontStyle::Normal => Base::Italic,
+            _ => Base::Regular,
         };
         Some(FontKey(face as u64))
     }
 
     fn select_fallback(&self, _: char, _: &Font, used: &[FontKey]) -> Option<FontKey> {
-        let regular = FontKey(Face::Regular as u64);
+        let regular = FontKey(Base::Regular as u64);
         (!used.contains(&regular)).then_some(regular)
     }
 

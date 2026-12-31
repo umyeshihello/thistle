@@ -1,6 +1,7 @@
 //! Drawing the page and the browser's own interface.
 
 use super::{BUTTON, Browser, Focus, TOOLBAR, control_field};
+use crate::bidi::{self, Line};
 use crate::canvas::{Canvas, Color, Rect};
 use crate::field::Colors;
 use crate::font::{ASCENT, DESCENT, Face, Fonts};
@@ -69,11 +70,10 @@ impl Browser {
                 let clip = layout.clip(item).map_or(view, |c| view.intersect(Rect { y: c.y + offset, ..c }));
                 canvas.set_clip(clip);
                 if let Some(range) = self.selection.and_then(|s| s.range_in(i, item))
-                    && let ItemKind::Text { text: Text::Document(span), size, face, .. } = item.kind
+                    && let ItemKind::Text { text: Text::Document(span), size, face, rtl, .. } = item.kind
                 {
-                    let text = &self.page.doc.str(span);
-                    let left = self.fonts.width(face, size, &text[..range.start]);
-                    let w = self.fonts.width(face, size, &text[range]);
+                    let run = bidi::run(&self.page.doc, item.node, span, face, size, rtl);
+                    let (left, w) = self.fonts.extent(run, range);
                     canvas.fill(Rect { x: rect.x + left, w, ..rect }, SELECTION);
                 }
                 draw_item(&mut canvas, &mut self.fonts, &self.page, &self.focus, self.scale, clip, item, rect);
@@ -96,9 +96,9 @@ impl Browser {
         let buttons = [("←", !self.back.is_empty()), ("→", !self.forward.is_empty()), ("↻", self.page.url.is_http())];
         for (i, (icon, enabled)) in buttons.into_iter().enumerate() {
             let size = 20.0 * s;
-            let x = (i as f32 + 0.5) * BUTTON * s - self.fonts.width(Face::Regular, size, icon) / 2.0;
+            let x = (i as f32 + 0.5) * BUTTON * s - self.fonts.width(Face::REGULAR, size, icon) / 2.0;
             let color = if enabled { TEXT } else { FAINT };
-            canvas.text(&mut self.fonts, (x, 27.0 * s), Face::Regular, size, color, icon);
+            canvas.text(&mut self.fonts, (x, 27.0 * s), Face::REGULAR, size, color, icon);
         }
         let url = self.shown_url();
         let editor = if let Focus::Address(editor) = &self.focus { Some(editor) } else { None };
@@ -115,14 +115,14 @@ impl Browser {
             (None, None) => return,
         };
         let (s, size) = (self.scale, 12.0 * self.scale);
-        let width = self.fonts.width(Face::Regular, size, &status) + 12.0 * s;
+        let width = self.fonts.width(Face::REGULAR, size, &status) + 12.0 * s;
         let height = 20.0 * s;
         let rect = Rect::new(0.0, self.height as f32 - height, width.min(self.width as f32), height);
         canvas.set_clip(rect);
         canvas.fill(rect, CHROME);
         canvas.border(rect, s, FAINT);
         let at = (6.0 * s, rect.y + 14.0 * s);
-        canvas.text(&mut self.fonts, at, Face::Regular, size, TEXT, &status);
+        canvas.text(&mut self.fonts, at, Face::REGULAR, size, TEXT, &status);
     }
 }
 
@@ -151,18 +151,20 @@ fn draw_item(
         }
         ItemKind::Fill(color) => canvas.fill(rect, color),
         ItemKind::Border { width, color } => canvas.border(rect, width, color),
-        ItemKind::Text { text, size, color, face, underline, strike } => {
-            let number;
-            let text = match text {
-                Text::Document(span) => page.doc.str(span),
-                Text::Static(text) => text,
-                Text::Number(n) => {
-                    number = format!("{n}.");
-                    &number
-                }
-            };
+        ItemKind::Text { text, size, color, face, rtl, underline, strike } => {
             let baseline = rect.y + ASCENT * size;
-            canvas.text(fonts, (rect.x, baseline), face, size, color, text);
+            match text {
+                Text::Document(span) => {
+                    let run = bidi::run(&page.doc, item.node, span, face, size, rtl);
+                    canvas.run(fonts, (rect.x, baseline), color, run);
+                }
+                Text::Static(text) => canvas.text(fonts, (rect.x, baseline), face, size, color, text),
+                Text::Number(number) => {
+                    let text = format!("{number}.");
+                    let line = Line::new(fonts, face, size, &text, rtl);
+                    canvas.line(fonts, (rect.x, baseline), color, &line);
+                }
+            }
             for (enabled, y) in [(underline, baseline + 0.12 * size), (strike, baseline - 0.28 * size)] {
                 if enabled {
                     canvas.fill(Rect::new(rect.x, y.round(), rect.w, line), color);
@@ -183,11 +185,13 @@ fn draw_item(
                 Control::Hidden => {}
                 Control::Text | Control::Password | Control::TextArea => {
                     let value = form::value(doc, item.node);
-                    let field = control_field(control, rect, scale);
+                    let field = control_field(control, rect, scale, page.is_rtl(item.node));
                     field.draw(canvas, fonts, clip, &FIELD_COLORS, &value, editor);
                     if let (true, Some(hint)) = (value.is_empty(), doc.attr(item.node, "placeholder")) {
-                        let at = (rect.x + 6.0 * scale, baseline(rect, size));
-                        canvas.text(fonts, at, Face::Regular, size, FAINT, hint);
+                        let line = Line::new(fonts, Face::REGULAR, size, hint, field.rtl);
+                        let edge = 6.0 * scale;
+                        let x = if field.rtl { rect.x + rect.w - edge - line.width } else { rect.x + edge };
+                        canvas.line(fonts, (x, baseline(rect, size)), FAINT, &line);
                     }
                 }
                 Control::Checkbox | Control::Radio => {
@@ -203,10 +207,15 @@ fn draw_item(
                     let color = if form::is_disabled(doc, item.node) { FAINT } else { TEXT };
                     let y = baseline(rect, size);
                     let label = form::label(doc, item.node);
-                    canvas.text(fonts, (rect.x + 0.6 * size, y), Face::Regular, size, color, &label);
+                    let rtl = page.is_rtl(item.node);
+                    let line = Line::new(fonts, Face::REGULAR, size, &label, rtl);
+                    let (left, right) = (rect.x + 0.6 * size, rect.x + rect.w - 0.6 * size);
                     if control == Control::Select {
-                        canvas.text(fonts, (rect.x + rect.w - 1.2 * size, y), Face::Regular, size, color, "▾");
+                        let arrow = if rtl { left } else { right - 0.6 * size };
+                        canvas.text(fonts, (arrow, y), Face::REGULAR, size, color, "▾");
                     }
+                    let x = if rtl { right - line.width } else { left };
+                    canvas.line(fonts, (x, y), color, &line);
                 }
             }
         }

@@ -3,6 +3,7 @@
 mod background;
 mod calc;
 mod color;
+mod font_face;
 mod index;
 mod media;
 mod parser;
@@ -11,6 +12,7 @@ mod selector;
 mod shorthand;
 mod tokenizer;
 
+pub use font_face::{Families, FontFace};
 pub use index::{Filter, Index, Key};
 pub use media::{MediaList, Viewport};
 pub use parser::{Declaration, Rule, Stylesheet, contains_var, parse_declarations};

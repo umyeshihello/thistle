@@ -1,14 +1,28 @@
-//! Glyph lookup, metrics and rasterising.
+//! Finding glyphs for characters, their widths and their images.
 
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, point};
-use memmap2::Mmap;
+mod glyph;
+mod shape;
+mod system;
+mod web;
+
+pub use glyph::Glyph;
+use glyph::Synthetic;
+pub use harfrust::Font;
+use harfrust::{Buffer, GlyphId, ShapePlan};
+pub use shape::Context;
+use shape::{QuickHasher, Shaped, is_complex};
 use std::collections::HashMap;
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::hash::BuildHasherDefault;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use web::WebFonts;
+pub use web::{FontSet, decode};
 
-/// The bundled fonts, which are always tried first.
+/// The bundled fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Face {
+pub enum Base {
     Regular,
     Bold,
     Italic,
@@ -22,131 +36,260 @@ pub static BUNDLED: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/DejaVuSansMono.ttf"),
 ];
 
+/// Which fonts to use for some text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Face {
+    base: Base,
+    /// A group of the page's own fonts, which are tried first. 0 is none.
+    web: u16,
+}
+
+impl Face {
+    pub const REGULAR: Face = Face::new(Base::Regular, 0);
+    pub const BOLD: Face = Face::new(Base::Bold, 0);
+
+    pub const fn new(base: Base, web: u16) -> Face {
+        Face { base, web }
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.web) * BUNDLED.len() + self.base as usize
+    }
+}
+
 /// Distance from the top of a line of text to its baseline, in ems.
 pub const ASCENT: f32 = 0.98;
 pub const DESCENT: f32 = 0.29;
 
-const MAX_FALLBACK_FONTS: usize = 100;
 const MAX_CACHED_BYTES: usize = 2 << 20;
 const TAB_WIDTH: f32 = 8.0;
+/// Numbers of web fonts start here, those of others at 0.
+const WEB: u16 = 0x8000;
 
-/// A rasterised glyph. `left` and `top` are relative to the pen position.
-pub struct Glyph {
-    pub left: i32,
-    pub top: i32,
-    pub width: usize,
-    /// One byte per pixel, row by row.
-    pub coverage: Box<[u8]>,
+/// A font that is ready for use.
+struct Instance {
+    font: Font,
+    units_per_em: f32,
+    synthetic: Synthetic,
+    /// Preparations for shaping, one for each script and direction.
+    plans: Vec<ShapePlan>,
 }
 
+impl Instance {
+    fn new(font: Font, synthetic: Synthetic) -> Instance {
+        let units_per_em = f32::from(font.units_per_em().max(1));
+        Instance { font, units_per_em, synthetic, plans: Vec::new() }
+    }
+
+    fn glyph(&self, c: char) -> Option<u16> {
+        let glyph = self.font.charmap().map_unicode(c)?;
+        u16::try_from(glyph.to_u32()).ok().filter(|g| *g != 0)
+    }
+
+    /// In ems.
+    fn advance(&self, glyph: u16) -> f32 {
+        self.font.glyph_metrics().h_advance(GlyphId::from(glyph)) / self.units_per_em
+    }
+}
+
+/// The glyph of a character by itself.
+#[derive(Clone, Copy)]
+struct Found {
+    font: u16,
+    glyph: u16,
+    /// In ems.
+    advance: f32,
+}
+
+/// Where a glyph goes, in ems from the start of the baseline and upwards.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    font: u16,
+    glyph: u16,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Text that goes in one direction. Its fonts can differ.
+#[derive(Clone, Copy, Debug)]
+pub struct Run<'a> {
+    pub text: &'a str,
+    pub face: Face,
+    /// The font size in pixels.
+    pub size: f32,
+    pub rtl: bool,
+    pub context: Context,
+}
+
+type Table<K, V> = HashMap<K, V, BuildHasherDefault<QuickHasher>>;
+type Ascii = [Option<Found>; 128];
+
 pub struct Fonts {
-    /// The bundled fonts, followed by the fallback fonts opened so far.
-    fonts: Vec<FontRef<'static>>,
-    /// Advance widths in ems. The array makes the common case fast.
-    ascii: [[f32; 128]; 4],
-    advances: HashMap<(Face, char), f32>,
+    /// The bundled fonts, followed by the system fonts opened so far.
+    fonts: Vec<Instance>,
+    web: WebFonts,
+    /// The glyphs of ASCII characters by the number of the face, which makes
+    /// the common case fast.
+    ascii: Vec<Option<Box<Ascii>>>,
+    others: Table<(Face, char), Found>,
+    shaped: Table<u64, Rc<Shaped>>,
+    buffer: Buffer,
     /// System fonts not opened yet, best last. `None` until first needed.
     candidates: Option<Vec<PathBuf>>,
-    glyphs: HashMap<(Face, char, u32), Glyph>,
+    /// By font, glyph and size.
+    glyphs: Table<(u16, u16, u32), Glyph>,
     cached_bytes: usize,
 }
 
 impl Default for Fonts {
     fn default() -> Self {
-        let parse = |data| FontRef::try_from_slice(data).expect("bundled fonts are valid");
-        let mut fonts = Fonts {
-            fonts: BUNDLED.map(parse).into(),
-            ascii: [[0.0; 128]; 4],
-            advances: HashMap::new(),
-            candidates: None,
-            glyphs: HashMap::new(),
-            cached_bytes: 0,
+        let open = |data: &'static [u8]| {
+            Instance::new(Font::new(data, 0).expect("bundled fonts are valid"), Synthetic::default())
         };
-        for face in [Face::Regular, Face::Bold, Face::Italic, Face::Mono] {
-            for c in ' '..='~' {
-                fonts.ascii[face as usize][c as usize] = fonts.measure(face, c);
-            }
-            fonts.ascii[face as usize][usize::from(b'\t')] = fonts.measure(face, ' ') * TAB_WIDTH;
+        Fonts {
+            fonts: BUNDLED.map(open).into(),
+            web: WebFonts::default(),
+            ascii: Vec::new(),
+            others: Table::default(),
+            shaped: Table::default(),
+            buffer: Buffer::new(),
+            candidates: None,
+            glyphs: Table::default(),
+            cached_bytes: 0,
         }
-        fonts
     }
 }
 
 impl Fonts {
-    /// The advance width of a character in ems.
+    /// The advance width of a character by itself, in ems.
     pub fn advance(&mut self, face: Face, c: char) -> f32 {
-        if c.is_ascii() {
-            return self.ascii[face as usize][c as usize];
-        }
-        if let Some(&advance) = self.advances.get(&(face, c)) {
-            return advance;
-        }
-        let advance = self.measure(face, c);
-        self.advances.insert((face, c), advance);
-        advance
+        self.find(face, c).advance
     }
 
-    /// The width of a string in pixels.
+    /// The width of a string in pixels, wherever its parts end up.
     pub fn width(&mut self, face: Face, size: f32, text: &str) -> f32 {
-        text.chars().map(|c| self.advance(face, c)).sum::<f32>() * size
+        let mut width = 0.0;
+        for (range, rtl) in split_directions(text) {
+            width += self.run_width(Run { text: &text[range], face, size, rtl, context: Context::default() });
+        }
+        width
     }
 
-    /// The byte position of the character boundary closest to `x`, in ems.
-    /// `len` is the position after the last character.
-    pub fn offset_at(
-        &mut self,
-        face: Face,
-        mut x: f32,
-        chars: impl Iterator<Item = (usize, char)>,
-        len: usize,
-    ) -> usize {
-        for (i, c) in chars {
-            let advance = self.advance(face, c);
-            if x < advance / 2.0 {
-                return i;
+    pub fn run_width(&mut self, run: Run) -> f32 {
+        let mut width = 0.0;
+        if run.face.web == 0 && run.text.is_ascii() {
+            run.text.chars().for_each(|c| width += self.find(run.face, c).advance);
+            return width * run.size;
+        }
+        self.each_char(run, |_, w| {
+            width += w;
+            true
+        });
+        width * run.size
+    }
+
+    /// Where the space between two characters is, in pixels from the left.
+    pub fn x_of(&mut self, run: Run, offset: usize) -> f32 {
+        let (mut before, mut total) = (0.0, 0.0);
+        self.each_char(run, |at, w| {
+            before += if at < offset { w } else { 0.0 };
+            total += w;
+            true
+        });
+        run.size * if run.rtl { total - before } else { before }
+    }
+
+    /// The left side and the width of a part, in pixels.
+    pub fn extent(&mut self, run: Run, part: Range<usize>) -> (f32, f32) {
+        let (a, b) = (self.x_of(run, part.start), self.x_of(run, part.end));
+        (a.min(b), (a - b).abs())
+    }
+
+    /// The position between two characters that is closest to `x`, in pixels.
+    pub fn offset_at(&mut self, run: Run, x: f32) -> usize {
+        let mut left = if run.rtl { self.run_width(run) - x } else { x } / run.size;
+        let mut found = run.text.len();
+        self.each_char(run, |at, w| {
+            if left < w / 2.0 {
+                found = at;
+                return false;
             }
-            x -= advance;
-        }
-        len
+            left -= w;
+            true
+        });
+        found
     }
 
-    fn measure(&mut self, face: Face, c: char) -> f32 {
-        if is_invisible(c) {
-            return 0.0;
-        }
-        let (font, glyph) = self.resolve(face, c);
-        let font = &self.fonts[font];
-        font.h_advance_unscaled(glyph) / font.units_per_em().unwrap_or(1000.0)
-    }
-
-    /// Finds a font that has the character. Falls back to "missing" boxes.
-    fn resolve(&mut self, face: Face, c: char) -> (usize, GlyphId) {
-        let opened = (0..self.fonts.len()).filter(|i| *i >= BUNDLED.len());
-        for i in [face as usize, Face::Regular as usize].into_iter().chain(opened) {
-            let glyph = self.fonts[i].glyph_id(c);
-            if glyph.0 != 0 {
-                return (i, glyph);
+    /// Calls `visit` with the offset and the width in ems of each character, in
+    /// the order of the text, until it returns `false`.
+    pub fn each_char(&mut self, run: Run, mut visit: impl FnMut(usize, f32) -> bool) {
+        for (start, body, separator) in words(run.text) {
+            if is_simple(run, body) {
+                for (at, c) in body.char_indices() {
+                    if !visit(start + at, self.find(run.face, c).advance) {
+                        return;
+                    }
+                }
+            } else {
+                let shaped = self.shape(run.face, body, run.rtl, word_context(run, start, body));
+                for ((at, _), width) in body.char_indices().zip(&shaped.widths) {
+                    if !visit(start + at, *width) {
+                        return;
+                    }
+                }
+            }
+            if let Some(separator) = separator
+                && !visit(start + body.len(), self.find(run.face, separator).advance)
+            {
+                return;
             }
         }
-        while let Some(path) = self.candidates.get_or_insert_with(find_system_fonts).pop() {
-            let Some(font) = open(&path) else { continue };
-            let glyph = font.glyph_id(c);
-            self.fonts.push(font);
-            if glyph.0 != 0 {
-                return (self.fonts.len() - 1, glyph);
-            }
-        }
-        (face as usize, GlyphId(0))
     }
 
-    /// The glyph image at a font size in pixels, or `None` if it is blank.
-    pub fn glyph(&mut self, face: Face, c: char, size: f32) -> Option<&Glyph> {
-        if c == ' ' || is_invisible(c) {
-            return None;
+    /// Adds the glyphs that have to be drawn for some text.
+    pub fn place(&mut self, run: Run, out: &mut Vec<Place>) {
+        if !run.rtl {
+            let mut x = 0.0;
+            for (start, word, separator) in words(run.text) {
+                x += self.place_word(run, start, word, x, out);
+                x += separator.map_or(0.0, |c| self.find(run.face, c).advance);
+            }
+            return;
         }
-        let key = (face, c, size.to_bits());
+        // From the left, so the last word comes first.
+        let mut x = 0.0;
+        for (start, word, separator) in words(run.text).collect::<Vec<_>>().into_iter().rev() {
+            x += separator.map_or(0.0, |c| self.find(run.face, c).advance);
+            x += self.place_word(run, start, word, x, out);
+        }
+    }
+
+    /// Returns the width.
+    fn place_word(&mut self, run: Run, start: usize, word: &str, left: f32, out: &mut Vec<Place>) -> f32 {
+        if !is_simple(run, word) {
+            let shaped = self.shape(run.face, word, run.rtl, word_context(run, start, word));
+            out.extend(shaped.glyphs.iter().map(|g| Place { x: g.x + left, ..*g }));
+            return shaped.width;
+        }
+        let mut x = left;
+        for c in word.chars() {
+            let Found { font, glyph, advance } = self.find(run.face, c);
+            if !is_invisible(c) {
+                out.push(Place { font, glyph, x, y: 0.0 });
+            }
+            x += advance;
+        }
+        x - left
+    }
+
+    /// The image of a glyph at a font size in pixels, or `None` if it is blank.
+    pub fn image(&mut self, place: Place, size: f32) -> Option<&Glyph> {
+        let key = (place.font, place.glyph, size.to_bits());
         if !self.glyphs.contains_key(&key) {
-            let glyph = self.rasterise(face, c, size);
+            let Instance { font, units_per_em, synthetic, .. } = self.instance_mut(place.font);
+            let glyph =
+                crate::image::survive(|| Some(glyph::draw(font, place.glyph, size / *units_per_em, *synthetic)));
+            let glyph = glyph.unwrap_or_default();
             if self.cached_bytes > MAX_CACHED_BYTES {
                 self.glyphs.clear();
                 self.cached_bytes = 0;
@@ -157,25 +300,156 @@ impl Fonts {
         self.glyphs.get(&key).filter(|g| g.width > 0)
     }
 
-    fn rasterise(&mut self, face: Face, c: char, size: f32) -> Glyph {
-        let (font, glyph) = self.resolve(face, c);
-        let font = &self.fonts[font];
-        // ab_glyph scales by line height rather than by em.
-        let scale = size * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0);
-        let glyph = glyph.with_scale_and_position(PxScale::from(scale), point(0.0, 0.0));
-        let Some(outline) = font.outline_glyph(glyph) else {
-            return Glyph { left: 0, top: 0, width: 0, coverage: Box::default() };
-        };
-        let bounds = outline.px_bounds();
-        let width = bounds.width() as usize;
-        let mut coverage = vec![0; width * bounds.height() as usize];
-        outline.draw(|x, y, c| {
-            if let Some(pixel) = coverage.get_mut(y as usize * width + x as usize) {
-                *pixel = (c * 255.0) as u8;
+    fn find(&mut self, face: Face, c: char) -> Found {
+        if c.is_ascii() {
+            let known = self.ascii.get(face.index()).and_then(Option::as_ref);
+            if let Some(found) = known.and_then(|table| table[c as usize]) {
+                return found;
             }
-        });
-        Glyph { left: bounds.min.x as i32, top: bounds.min.y as i32, width, coverage: coverage.into() }
+        } else if let Some(found) = self.others.get(&(face, c)) {
+            return *found;
+        }
+        let (font, glyph) = self.resolve(face, if c == '\t' { ' ' } else { c });
+        let advance = match c {
+            '\t' => self.instance_mut(font).advance(glyph) * TAB_WIDTH,
+            _ if is_invisible(c) => 0.0,
+            _ => self.instance_mut(font).advance(glyph),
+        };
+        let found = Found { font, glyph, advance };
+        if c.is_ascii() {
+            if self.ascii.len() <= face.index() {
+                self.ascii.resize_with(face.index() + 1, || None);
+            }
+            self.ascii[face.index()].get_or_insert_with(|| Box::new([None; 128]))[c as usize] = Some(found);
+        } else {
+            self.others.insert((face, c), found);
+        }
+        found
     }
+
+    /// Finds a font that has the character. Falls back to "missing" boxes.
+    fn resolve(&mut self, face: Face, c: char) -> (u16, u16) {
+        if face.web > 0
+            && let Some((font, glyph)) = self.web.find(face.web, c)
+        {
+            return (WEB + font, glyph);
+        }
+        let opened = BUNDLED.len()..self.fonts.len();
+        for i in [face.base as usize, Base::Regular as usize].into_iter().chain(opened) {
+            if let Some(glyph) = self.fonts[i].glyph(c) {
+                return (i as u16, glyph);
+            }
+        }
+        // The system fonts are not going to have these either.
+        if !is_invisible(c) {
+            while let Some(path) = self.candidates.get_or_insert_with(system::find).pop() {
+                let Some(font) = system::open(&path) else { continue };
+                self.fonts.push(Instance::new(font, Synthetic::default()));
+                let index = self.fonts.len() - 1;
+                if let Some(glyph) = self.fonts[index].glyph(c) {
+                    return (index as u16, glyph);
+                }
+            }
+        }
+        (face.base as u16, 0)
+    }
+
+    fn instance_mut(&mut self, font: u16) -> &mut Instance {
+        match font.checked_sub(WEB) {
+            Some(index) => &mut self.web.instances[usize::from(index)],
+            None => &mut self.fonts[usize::from(font)],
+        }
+    }
+
+    // Fonts of pages
+
+    /// Uses the fonts of the current page. Has to be called when its styles
+    /// have been computed.
+    pub fn use_set(&mut self, set: &Arc<FontSet>) {
+        self.web.replace_set(set.clone());
+        self.forget_text();
+        self.glyphs.retain(|key, _| key.0 < WEB);
+        self.cached_bytes = self.glyphs.values().map(|g| g.coverage.len()).sum();
+    }
+
+    /// Frees the fonts of a page that is not shown any more.
+    pub fn leave_page(&mut self) {
+        self.web = WebFonts::default();
+        self.use_set(&Arc::default());
+    }
+
+    /// Addresses of fonts that turned out to be needed.
+    pub fn take_wanted(&mut self) -> Vec<Arc<str>> {
+        std::mem::take(&mut self.web.wanted)
+    }
+
+    /// Takes in a font that has been loaded, or that could not be. Returns
+    /// whether the page needs a new layout.
+    pub fn loaded(&mut self, url: &str, font: Option<Font>) -> bool {
+        let is_expected = self.web.loaded(url, font);
+        if is_expected {
+            self.forget_text();
+        }
+        is_expected
+    }
+
+    /// Forgets which glyphs belong to text in web fonts.
+    fn forget_text(&mut self) {
+        self.ascii.truncate(BUNDLED.len());
+        self.others.retain(|(face, _), _| face.web == 0);
+        self.shaped.clear();
+    }
+}
+
+/// Whether the glyphs of a word can be looked up one by one. Fonts of pages can
+/// have rules for any text, such as names that turn into icons.
+fn is_simple(run: Run, word: &str) -> bool {
+    !run.rtl && run.face.web == 0 && (word.is_ascii() || !word.chars().any(is_complex))
+}
+
+/// Only the first and the last word of a run touch what is around it.
+fn word_context(run: Run, start: usize, word: &str) -> Context {
+    Context {
+        before: run.context.before.filter(|_| start == 0),
+        after: run.context.after.filter(|_| start + word.len() == run.text.len()),
+    }
+}
+
+/// Words with where they start, and the space or tab after them.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str, Option<char>)> {
+    let mut start = 0;
+    text.split_inclusive([' ', '\t']).map(move |word| {
+        let at = start;
+        start += word.len();
+        let separator = word.chars().next_back().filter(|c| matches!(c, ' ' | '\t'));
+        (at, &word[..word.len() - usize::from(separator.is_some())], separator)
+    })
+}
+
+/// Splits text where its letters change direction, without looking any closer.
+pub fn split_directions(text: &str) -> impl Iterator<Item = (Range<usize>, bool)> {
+    let mut start = 0;
+    let is_mixed = crate::bidi::has_rtl(text);
+    std::iter::from_fn(move || {
+        if start >= text.len() {
+            return None;
+        }
+        let from = start;
+        let mut rtl = None;
+        start = text.len();
+        for (i, c) in text[from..].char_indices().take_while(|_| is_mixed) {
+            let direction = if crate::bidi::is_rtl(c) { Some(true) } else { c.is_alphanumeric().then_some(false) };
+            match (rtl, direction) {
+                (Some(a), Some(b)) if a != b => {
+                    start = from + i;
+                    break;
+                }
+                (None, Some(_)) => rtl = direction,
+                _ => {}
+            }
+        }
+        Some((from..start, rtl.unwrap_or(false)))
+    })
 }
 
 /// Controls, zero-width characters, direction marks and variation selectors.
@@ -184,67 +458,5 @@ fn is_invisible(c: char) -> bool {
         | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
 }
 
-fn open(path: &Path) -> Option<FontRef<'static>> {
-    let file = File::open(path).ok()?;
-    // SAFETY: system font files are not modified in place while in use.
-    let map = unsafe { Mmap::map(&file) }.ok()?;
-    // Fonts stay open until the program exits. The number of them is limited.
-    let data: &'static Mmap = Box::leak(Box::new(map));
-    FontRef::try_from_slice_and_index(data, 0).ok()
-}
-
-fn find_system_fonts() -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from("/usr/share/fonts"), "/usr/local/share/fonts".into()];
-    if let Some(windows) = std::env::var_os("WINDIR") {
-        dirs = vec![PathBuf::from(windows).join("Fonts")];
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/fonts"));
-    }
-    let mut found = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                dirs.push(path);
-            } else if let Some(rank) = rank(&entry.file_name().to_string_lossy()) {
-                found.push((rank, path));
-            }
-        }
-    }
-    found.sort();
-    found.truncate(MAX_FALLBACK_FONTS);
-    found.into_iter().rev().map(|(_, path)| path).collect()
-}
-
-/// How early to try a font file, lowest first, or `None` for unsuitable ones.
-fn rank(file_name: &str) -> Option<u8> {
-    let name = file_name.to_ascii_lowercase();
-    let contains = |parts: &[&str]| parts.iter().any(|p| name.contains(p));
-    if !contains(&[".ttf", ".otf", ".ttc"]) || contains(&["bold", "italic", "oblique", "light", "thin", "color"]) {
-        return None;
-    }
-    // Fonts covering the most used scripts, on Linux and then on Windows.
-    if contains(&["sanscjk", "sansfallback", "wqy", "msyh", "msgothic", "malgun.", "arial.", "seguisym", "nirmala."]) {
-        return Some(0);
-    }
-    Some(if contains(&["notosans", "tahoma.", "leelawui.", "ebrima.", "gadugi."]) { 1 } else { 2 })
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metrics_and_glyphs() {
-        let mut fonts = Fonts::default();
-        let m = fonts.width(Face::Regular, 10.0, "m");
-        assert!((m - 9.74).abs() < 0.01, "{m}");
-        assert_eq!(fonts.width(Face::Mono, 10.0, "il"), fonts.width(Face::Mono, 10.0, "MW"));
-        assert_eq!(fonts.width(Face::Regular, 10.0, "\u{200b}\u{ad}"), 0.0);
-        let glyph = fonts.glyph(Face::Regular, 'H', 20.0).unwrap();
-        assert!(glyph.top < -13 && glyph.coverage.contains(&255));
-        assert!(fonts.glyph(Face::Regular, ' ', 20.0).is_none());
-        // Must not fail whatever fonts are installed.
-        assert!(fonts.width(Face::Regular, 10.0, "語\u{10ffff}") > 0.0);
-    }
-}
+mod tests;

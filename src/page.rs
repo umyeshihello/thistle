@@ -71,8 +71,17 @@ impl Page {
 
     /// Lays the page out unless that has been done already.
     pub fn layout(&mut self, fonts: &mut Fonts, window: Window) -> &Layout {
-        let styles = self.styles.get_or_insert_with(|| compute(&self.doc, &self.sheets, window));
+        let styles = self.styles.get_or_insert_with(|| {
+            let styles = compute(&self.doc, &self.sheets, window);
+            fonts.use_set(&styles.fonts);
+            styles
+        });
         self.layout.get_or_insert_with(|| Layout::new(&self.doc, styles, fonts, &mut self.images, window))
+    }
+
+    /// Whether an element goes from right to left.
+    pub fn is_rtl(&self, node: NodeId) -> bool {
+        self.styles.as_ref().is_some_and(|styles| styles.get(node).rtl)
     }
 
     pub fn current_layout(&self) -> Option<&Layout> {

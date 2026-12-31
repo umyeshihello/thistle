@@ -12,13 +12,13 @@ html { color: #202122 }
 body { margin: 8px }
 p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
 blockquote, figure { margin-left: 2.5em; margin-right: 2.5em }
-ul, ol, menu, dir { padding-left: 2.5em }
+ul, ol, menu, dir { padding-inline-start: 2.5em }
 ul, menu, dir { list-style-type: disc }
 ol { list-style-type: decimal }
 :is(ul, ol, menu, dir) ul, :is(ul, ol, menu, dir) ol { margin-top: 0; margin-bottom: 0 }
 li { display: list-item }
-summary { display: list-item; list-style-type: disc; padding-left: 1.2em }
-dd { margin-left: 2.5em }
+summary { display: list-item; list-style-type: disc; padding-inline-start: 1.2em }
+dd { margin-inline-start: 2.5em }
 fieldset { margin: 0 2px; padding: .35em .75em .6em; border: 1px solid #a2a9b1 }
 hr { margin: .5em 0; border-top: 1px solid #a2a9b1 }
 center { text-align: -webkit-center }
@@ -45,6 +45,11 @@ sub { vertical-align: sub; font-size: .75em }
 sup { vertical-align: super; font-size: .75em }
 nobr { white-space: nowrap }
 input, select, button, textarea { display: inline-block }
+
+[dir=ltr i] { direction: ltr }
+[dir=rtl i] { direction: rtl }
+[dir], bdi { unicode-bidi: isolate }
+bdo, bdo[dir] { unicode-bidi: isolate-override }
 
 table { display: table; border-spacing: 2px; text-align: start }
 thead { display: table-header-group }
