@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="180" alt="Thistle logo: a thistle in dithered beige dots with a thick black border">
+</p>
+
 # Thistle
 
 A small web browser with its own engine, written from scratch in Rust. No
