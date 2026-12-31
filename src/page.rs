@@ -4,42 +4,36 @@ use crate::dom::{Document, NodeId, ROOT};
 use crate::font::Fonts;
 use crate::html::{decode_bytes, escape, parse};
 use crate::layout::Layout;
-use crate::net::{Client, Request, Response};
+use crate::net::Response;
+use crate::style::{Sheet, Window};
 use crate::url::{Url, percent_decode};
 
 pub struct Page {
     pub url: Url,
     pub title: String,
     pub doc: Document,
+    pub sheets: Vec<Sheet>,
     /// Created on demand and dropped while the page is not shown.
     layout: Option<Layout>,
     pub scroll: f32,
 }
 
 impl Page {
+    /// The style sheets still have to be loaded.
     pub fn from_html(url: Url, html: &str) -> Page {
         let doc = parse(html);
         let title = doc.find("title").map(|t| doc.text_content(t)).unwrap_or_default();
-        Page { url, title, doc, layout: None, scroll: 0.0 }
+        Page { url, title, doc, sheets: Vec::new(), layout: None, scroll: 0.0 }
     }
 
-    /// Fetches a page. Failures become pages that describe them.
-    pub fn load(client: &Client, request: Request) -> Page {
-        let url = request.url.clone();
-        match client.fetch(request) {
-            Ok((url, response)) => Page::from_response(url, response),
-            Err(error) => Page::message(url, "This page could not be loaded", &error.to_string()),
-        }
-    }
-
-    fn message(url: Url, heading: &str, detail: &str) -> Page {
+    pub fn message(url: Url, heading: &str, detail: &str) -> Page {
         let (shown_url, detail) = (escape(&url.to_string()), escape(detail));
         let html =
             format!("<title>{heading}</title><h1>{heading}</h1><p>{detail}<p><a href=\"{shown_url}\">Try again</a>");
         Page::from_html(url, &html)
     }
 
-    fn from_response(url: Url, response: Response) -> Page {
+    pub fn from_response(url: Url, response: Response) -> Page {
         let content_type = response.header("content-type").unwrap_or("text/html").to_string();
         let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         if response.body.is_empty() && response.status != 200 {
@@ -56,8 +50,8 @@ impl Page {
     }
 
     /// Lays the page out unless that has been done already.
-    pub fn layout(&mut self, fonts: &mut Fonts, width: f32, scale: f32) -> &Layout {
-        self.layout.get_or_insert_with(|| Layout::new(&self.doc, fonts, width, scale))
+    pub fn layout(&mut self, fonts: &mut Fonts, window: Window) -> &Layout {
+        self.layout.get_or_insert_with(|| Layout::new(&self.doc, &self.sheets, fonts, window))
     }
 
     pub fn current_layout(&self) -> Option<&Layout> {

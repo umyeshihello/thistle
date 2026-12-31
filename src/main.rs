@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 use thistle::browser::{Browser, Key, Pointer};
-use thistle::net::Client;
+use thistle::loader::Loader;
 use thistle::page::Page;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -32,12 +32,12 @@ struct App {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<Loaded>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let client = Arc::new(Client::default());
+    let loader = Arc::new(Loader::default());
     let mut browser = Browser::new(move |id, request| {
-        let (proxy, client) = (proxy.clone(), client.clone());
+        let (proxy, loader) = (proxy.clone(), loader.clone());
         std::thread::spawn(move || {
             // Sending fails only when the window has been closed.
-            let _ = proxy.send_event(Loaded(id, Page::load(&client, request)));
+            let _ = proxy.send_event(Loaded(id, loader.load(request)));
         });
     });
     if let Some(url) = std::env::args().nth(1) {

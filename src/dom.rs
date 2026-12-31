@@ -33,8 +33,18 @@ struct Node {
     parent: NodeId,
     first_child: NodeId,
     last_child: NodeId,
+    previous_sibling: NodeId,
     next_sibling: NodeId,
     kind: Kind,
+}
+
+/// A `<style>` element or a `<link rel=stylesheet>`.
+#[derive(Debug, PartialEq)]
+pub struct StyleSource {
+    /// The CSS itself, or the address to load it from.
+    pub text: String,
+    pub is_link: bool,
+    pub media: String,
 }
 
 pub struct Document {
@@ -46,6 +56,8 @@ pub struct Document {
     name_ids: HashMap<Arc<str>, u16>,
     /// What the user entered into form controls, overriding the attributes.
     pub values: HashMap<NodeId, String>,
+    /// Style sheets in document order. Loading the page takes them out.
+    pub style_sources: Vec<StyleSource>,
     pub checked: HashMap<NodeId, bool>,
 }
 
@@ -58,6 +70,7 @@ impl Default for Document {
             names: Vec::new(),
             name_ids: HashMap::new(),
             values: HashMap::new(),
+            style_sources: Vec::new(),
             checked: HashMap::new(),
         };
         doc.add_node(Kind::Document);
@@ -67,8 +80,14 @@ impl Default for Document {
 
 impl Document {
     fn add_node(&mut self, kind: Kind) -> NodeId {
-        let links = Node { parent: NONE, first_child: NONE, last_child: NONE, next_sibling: NONE, kind };
-        self.nodes.push(links);
+        self.nodes.push(Node {
+            parent: NONE,
+            first_child: NONE,
+            last_child: NONE,
+            previous_sibling: NONE,
+            next_sibling: NONE,
+            kind,
+        });
         self.nodes.len() as NodeId - 1
     }
 
@@ -135,25 +154,108 @@ impl Document {
         self.append(parent, node);
     }
 
+    /// Adds a detached node as the last child.
     pub fn append(&mut self, parent: NodeId, child: NodeId) {
-        let last = self.nodes[parent as usize].last_child;
+        let last = std::mem::replace(&mut self.nodes[parent as usize].last_child, child);
         match self.nodes.get_mut(last as usize) {
             Some(last) => last.next_sibling = child,
             None => self.nodes[parent as usize].first_child = child,
         }
-        self.nodes[parent as usize].last_child = child;
+        self.nodes[child as usize].previous_sibling = last;
         self.nodes[child as usize].parent = parent;
     }
 
+    /// Adds a detached node in front of one that has a parent.
     pub fn insert_before(&mut self, sibling: NodeId, child: NodeId) {
-        let Some(parent) = self.parent(sibling) else { return };
-        let previous = self.children(parent).take_while(|n| *n != sibling).last();
-        match previous {
-            Some(previous) => self.nodes[previous as usize].next_sibling = child,
+        let parent = self.nodes[sibling as usize].parent;
+        let previous = std::mem::replace(&mut self.nodes[sibling as usize].previous_sibling, child);
+        match self.nodes.get_mut(previous as usize) {
+            Some(previous) => previous.next_sibling = child,
             None => self.nodes[parent as usize].first_child = child,
         }
-        self.nodes[child as usize].next_sibling = sibling;
-        self.nodes[child as usize].parent = parent;
+        let child = &mut self.nodes[child as usize];
+        (child.parent, child.previous_sibling, child.next_sibling) = (parent, previous, sibling);
+    }
+
+    /// Adds text in front of a node, extending the text already there if possible.
+    pub fn insert_text_before(&mut self, sibling: NodeId, write: impl FnOnce(&mut String)) {
+        let start = self.text.len() as u32;
+        write(&mut self.text);
+        let end = self.text.len() as u32;
+        let previous = self.nodes[sibling as usize].previous_sibling;
+        if let Some(Node { kind: Kind::Text(span), .. }) = self.nodes.get_mut(previous as usize)
+            && span.end == start
+        {
+            span.end = end;
+        } else if start < end {
+            let node = self.add_node(Kind::Text(Span { start, end }));
+            self.insert_before(sibling, node);
+        }
+    }
+
+    /// Takes a node and everything below it out of the tree.
+    pub fn detach(&mut self, id: NodeId) {
+        let Node { parent, previous_sibling, next_sibling, .. } = self.nodes[id as usize];
+        match self.nodes.get_mut(previous_sibling as usize) {
+            Some(previous) => previous.next_sibling = next_sibling,
+            None if parent != NONE => self.nodes[parent as usize].first_child = next_sibling,
+            None => {}
+        }
+        match self.nodes.get_mut(next_sibling as usize) {
+            Some(next) => next.previous_sibling = previous_sibling,
+            None if parent != NONE => self.nodes[parent as usize].last_child = previous_sibling,
+            None => {}
+        }
+        let node = &mut self.nodes[id as usize];
+        (node.parent, node.previous_sibling, node.next_sibling) = (NONE, NONE, NONE);
+    }
+
+    /// A new element with the same name and attributes, but no children.
+    pub fn clone_element(&mut self, id: NodeId) -> NodeId {
+        self.add_node(self.nodes[id as usize].kind)
+    }
+
+    pub fn same_name_and_attrs(&self, a: NodeId, b: NodeId) -> bool {
+        let (Kind::Element { name: a_name, attrs: a }, Kind::Element { name: b_name, attrs: b }) =
+            (self.nodes[a as usize].kind, self.nodes[b as usize].kind)
+        else {
+            return false;
+        };
+        let list = |span: Span| self.attrs[span.start as usize..span.end as usize].iter();
+        let same = |x: &(u16, Span), y: &(u16, Span)| x.0 == y.0 && self.str(x.1) == self.str(y.1);
+        a_name == b_name && a.end - a.start == b.end - b.start && list(a).all(|x| list(b).any(|y| same(x, y)))
+    }
+
+    /// Gives an element that has no attributes those of another element.
+    pub fn copy_attrs(&mut self, from: NodeId, to: NodeId) {
+        let Kind::Element { attrs: new, .. } = self.nodes[from as usize].kind else { return };
+        if let Kind::Element { attrs, .. } = &mut self.nodes[to as usize].kind
+            && attrs.start == attrs.end
+        {
+            *attrs = new;
+        }
+    }
+
+    /// Adds an attribute without a value, or removes the attribute if it exists.
+    pub fn toggle_attr(&mut self, id: NodeId, name: &str) {
+        let had = self.attr(id, name).is_some();
+        let (name, _) = self.intern(name);
+        let Kind::Element { attrs: old, .. } = self.nodes[id as usize].kind else { return };
+        // Elements can share attributes, so this one gets its own.
+        let start = self.attrs.len() as u32;
+        for i in old.start..old.end {
+            let attr = self.attrs[i as usize];
+            if attr.0 != name {
+                self.attrs.push(attr);
+            }
+        }
+        if !had {
+            self.attrs.push((name, Span { start: 0, end: 0 }));
+        }
+        let end = self.attrs.len() as u32;
+        if let Kind::Element { attrs, .. } = &mut self.nodes[id as usize].kind {
+            *attrs = Span { start, end };
+        }
     }
 
     /// Releases memory that was reserved for growing.
@@ -167,6 +269,10 @@ impl Document {
         Some(self.nodes[id as usize].parent).filter(|p| *p != NONE)
     }
 
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        Some(self.nodes[id as usize].first_child).filter(|n| *n != NONE)
+    }
+
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let mut next = self.nodes[id as usize].first_child;
         std::iter::from_fn(move || {
@@ -174,6 +280,26 @@ impl Document {
             next = self.nodes[current as usize].next_sibling;
             Some(current)
         })
+    }
+
+    /// The elements before a node with the same parent, closest first.
+    pub fn previous_elements(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let previous = |id: &NodeId| Some(self.nodes[*id as usize].previous_sibling).filter(|n| *n != NONE);
+        std::iter::successors(previous(&id), previous).filter(|n| !self.tag(*n).is_empty())
+    }
+
+    pub fn next_elements(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let next = |id: &NodeId| Some(self.nodes[*id as usize].next_sibling).filter(|n| *n != NONE);
+        std::iter::successors(next(&id), next).filter(|n| !self.tag(*n).is_empty())
+    }
+
+    /// The number of nodes. Ids are smaller than this.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.len() <= 1
     }
 
     /// The node itself, then its ancestors.
@@ -210,6 +336,14 @@ impl Document {
 
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
         self.attr_span(id, name).map(|span| self.str(span))
+    }
+
+    pub fn attr_names(&self, id: NodeId) -> impl Iterator<Item = &str> {
+        let attrs = match self.nodes[id as usize].kind {
+            Kind::Element { attrs, .. } => &self.attrs[attrs.start as usize..attrs.end as usize],
+            _ => &[],
+        };
+        attrs.iter().map(|a| &*self.names[usize::from(a.0)])
     }
 
     pub fn attr_span(&self, id: NodeId, name: &str) -> Option<Span> {

@@ -1,130 +1,37 @@
-//! Builds the document tree (WHATWG HTML section 13.2.6, simplified).
+//! Builds the document tree (WHATWG HTML section 13.2.6).
 //!
-//! Left out: the adoption agency algorithm, reconstruction of formatting
-//! elements, and quirks mode. Unclosed and misnested tags still end up in a
-//! sensible place.
+//! Follows the standard's error recovery for unclosed and misnested tags and
+//! for misplaced table content, so that broken pages come out as in other
+//! browsers. Left out are quirks mode, framesets and scripting.
+
+mod formatting;
+mod tags;
 
 use super::tokenizer::{Token, Tokenizer, decode_attr, decode_text, strip_newline};
-use crate::dom::{Document, NodeId, ROOT};
+use crate::dom::{Document, NodeId, ROOT, StyleSource};
+use tags::*;
 
 /// Deeper elements are added as siblings, so that code walking the tree can
 /// recurse. Browsers do the same, with a limit of 512.
 const MAX_DEPTH: usize = 200;
 
-fn is_void(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "frame"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
-/// Elements whose start tag ends an open `<p>`.
-fn closes_p(tag: &str) -> bool {
-    matches!(
-        tag,
-        "address"
-            | "article"
-            | "aside"
-            | "blockquote"
-            | "center"
-            | "details"
-            | "dialog"
-            | "dir"
-            | "div"
-            | "dl"
-            | "fieldset"
-            | "figcaption"
-            | "figure"
-            | "footer"
-            | "form"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "hgroup"
-            | "hr"
-            | "main"
-            | "menu"
-            | "nav"
-            | "ol"
-            | "p"
-            | "pre"
-            | "search"
-            | "section"
-            | "summary"
-            | "table"
-            | "ul"
-            | "li"
-            | "dd"
-            | "dt"
-            | "plaintext"
-            | "listing"
-            | "xmp"
-    )
-}
-
-/// Elements that end tags of enclosing elements do not see past.
-fn is_scope(tag: &str) -> bool {
-    matches!(tag, "html" | "table" | "td" | "th" | "caption" | "template" | "object" | "marquee" | "applet")
-}
-
-fn is_heading(tag: &str) -> bool {
-    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-}
-
-/// Elements that hold only other table parts.
-fn is_table_context(tag: &str) -> bool {
-    matches!(tag, "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup")
-}
-
-fn is_table_part(tag: &str) -> bool {
-    is_table_context(tag) && tag != "table" || matches!(tag, "td" | "th" | "caption" | "col")
-}
-
-/// Block-level elements, which inline end tags do not close.
-fn is_special(tag: &str) -> bool {
-    closes_p(tag) || is_scope(tag) || is_table_part(tag) || matches!(tag, "body" | "button" | "select" | "textarea")
-}
-
 struct Parser {
     doc: Document,
     /// The open elements, outermost first.
     stack: Vec<NodeId>,
+    /// Open formatting elements, such as `<b>`, that are reopened when
+    /// something else closes them. `None` is a marker that hides earlier ones.
+    formatting: Vec<Option<NodeId>>,
+    html: NodeId,
     head: NodeId,
     body: NodeId,
+    /// The form that has not been ended by its own end tag yet.
+    form: Option<NodeId>,
     in_head: bool,
 }
 
 pub fn parse(html: &str) -> Document {
-    let mut parser = Parser { doc: Document::default(), stack: Vec::new(), head: 0, body: 0, in_head: true };
-    let mut element = |parent, tag| {
-        let (name, _) = parser.doc.intern(tag);
-        let id = parser.doc.new_element(name, &[], decode_attr);
-        parser.doc.append(parent, id);
-        id
-    };
-    let root = element(ROOT, "html");
-    let head = element(root, "head");
-    let body = element(root, "body");
-    (parser.head, parser.body) = (head, body);
-    parser.stack = vec![root, head];
-
+    let mut parser = Parser::new();
     let mut tokens = Tokenizer::new(html);
     while let Some(token) = tokens.next() {
         match token {
@@ -138,8 +45,27 @@ pub fn parse(html: &str) -> Document {
 }
 
 impl Parser {
+    fn new() -> Parser {
+        let mut doc = Document::default();
+        let mut element = |parent, tag| {
+            let (name, _) = doc.intern(tag);
+            let id = doc.new_element(name, &[], decode_attr);
+            doc.append(parent, id);
+            id
+        };
+        let html = element(ROOT, "html");
+        let (head, body) = (element(html, "head"), element(html, "body"));
+        Parser { doc, stack: vec![html, head], formatting: Vec::new(), html, head, body, form: None, in_head: true }
+    }
+
+    // The stack of open elements
+
     fn current(&self) -> NodeId {
         self.stack[self.stack.len() - 1]
+    }
+
+    fn current_tag(&self) -> &str {
+        self.doc.tag(self.current())
     }
 
     fn is_open(&self, tag: &str) -> bool {
@@ -152,39 +78,84 @@ impl Parser {
         self.stack.push(self.body);
     }
 
-    /// Closes the innermost open element matching `target`, unless there is a
+    /// Finds the innermost open element matching `target`, unless there is a
     /// `barrier` in between.
-    fn close(&mut self, target: impl Fn(&str) -> bool, barrier: impl Fn(&str) -> bool) {
+    fn find_open(&self, target: impl Fn(&str) -> bool, barrier: impl Fn(&str) -> bool) -> Option<usize> {
         // The first two elements, <html> and <head> or <body>, stay open.
         for i in (2..self.stack.len()).rev() {
             let tag = self.doc.tag(self.stack[i]);
             if target(tag) {
-                self.stack.truncate(i);
-                return;
+                return Some(i);
             }
             if barrier(tag) {
-                return;
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Closes the element at an index of the stack and everything inside it.
+    fn close_from(&mut self, index: usize) {
+        for node in self.stack.split_off(index) {
+            if has_own_formatting(self.doc.tag(node)) {
+                self.clear_formatting_to_marker();
             }
         }
     }
 
-    /// The table that misplaced content must be moved in front of, if any.
-    fn foster_table(&self) -> Option<NodeId> {
-        if !is_table_context(self.doc.tag(self.current())) {
+    /// Closes what `find_open` finds. Returns whether there was something.
+    fn close(&mut self, target: impl Fn(&str) -> bool, barrier: impl Fn(&str) -> bool) -> bool {
+        let found = self.find_open(target, barrier);
+        if let Some(index) = found {
+            self.close_from(index);
+        }
+        found.is_some()
+    }
+
+    fn push(&mut self, id: NodeId) -> bool {
+        let fits = self.stack.len() < MAX_DEPTH;
+        if fits {
+            self.stack.push(id);
+        }
+        fits
+    }
+
+    // Inserting
+
+    /// The table that content placed inside `parent` must be moved in front of.
+    fn foster_table(&self, parent: NodeId) -> Option<NodeId> {
+        if !is_table_context(self.doc.tag(parent)) {
             return None;
         }
         self.stack.iter().rev().copied().find(|n| self.doc.tag(*n) == "table")
     }
 
+    /// Adds a detached element to `parent`, or where it belongs instead.
+    fn place(&mut self, parent: NodeId, id: NodeId) {
+        let tag = self.doc.tag(id);
+        let fits_in_table = is_table_part(tag) || matches!(tag, "form" | "template") || self.is_hidden_input(id);
+        match self.foster_table(parent).filter(|_| !fits_in_table) {
+            Some(table) => self.doc.insert_before(table, id),
+            None => self.doc.append(parent, id),
+        }
+    }
+
+    fn is_hidden_input(&self, id: NodeId) -> bool {
+        let is_hidden = |kind: &str| kind.eq_ignore_ascii_case("hidden");
+        self.doc.tag(id) == "input" && self.doc.attr(id, "type").is_some_and(is_hidden)
+    }
+
     fn insert(&mut self, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
         let (name, _) = self.doc.intern(tag);
         let id = self.doc.new_element(name, attrs, decode_attr);
-        let belongs = is_table_part(tag) || matches!(tag, "form" | "input" | "template");
-        match self.foster_table().filter(|_| !belongs) {
-            Some(table) => self.doc.insert_before(table, id),
-            None => self.doc.append(self.current(), id),
-        }
+        self.place(self.current(), id);
         id
+    }
+
+    /// Opens an element whose start tag was left out.
+    fn open_implied(&mut self, tag: &str) {
+        let id = self.insert(tag, &[]);
+        self.push(id);
     }
 
     fn text(&mut self, raw: &str) {
@@ -195,42 +166,52 @@ impl Parser {
             }
             self.enter_body();
         }
-        let mut parent = self.current();
-        let tag = self.doc.tag(parent);
-        if blank && (is_table_context(tag) || matches!(tag, "ul" | "ol" | "dl" | "select" | "html")) {
+        let tag = self.current_tag();
+        // Whitespace that could not be displayed anyway.
+        let is_dropped = is_table_context(tag) || matches!(tag, "ul" | "ol" | "dl" | "select" | "html");
+        if blank && is_dropped {
             return;
         }
-        if let Some(table) = self.foster_table() {
-            // Simplification: goes to the end of the table's parent.
-            parent = self.doc.parent(table).unwrap_or(self.body);
+        self.close_columns();
+        if !self.in_head {
+            self.reopen_formatting();
         }
-        if self.is_open("pre") || self.is_open("listing") {
-            self.doc.append_text(parent, |out| decode_text(raw, out));
-        } else {
-            self.doc.append_text(parent, |out| {
-                let start = out.len();
-                decode_text(raw, out);
+        let keep_whitespace = self.is_open("pre") || self.is_open("listing");
+        let write = |out: &mut String| {
+            let start = out.len();
+            decode_text(raw, out);
+            if !keep_whitespace {
                 collapse_whitespace(out, start);
-            });
+            }
+        };
+        let parent = self.current();
+        match self.foster_table(parent) {
+            Some(table) => self.doc.insert_text_before(table, write),
+            None => self.doc.append_text(parent, write),
         }
     }
 
+    // Tags
+
     fn start_tag(&mut self, name: &str, self_closing: bool, tokens: &mut Tokenizer) {
-        let (_, tag) = self.doc.intern(name);
+        let (_, tag) = self.doc.intern(if name.eq_ignore_ascii_case("image") { "img" } else { name });
         let tag = &*tag;
         match tag {
-            "html" | "head" => return,
+            "html" => return self.keep_attrs(self.html, tokens),
+            "head" => return,
             "body" => {
                 if self.in_head {
                     self.enter_body();
                 }
-                return;
+                return self.keep_attrs(self.body, tokens);
             }
-            // Dropped, as nothing uses them yet.
-            "script" | "style" => {
+            "script" => {
+                // Dropped, as nothing uses scripts yet.
                 tokens.raw_text(tag);
+                tokens.next();
                 return;
             }
+            "style" => return self.style_element(tokens),
             _ => {}
         }
         let head_content = matches!(tag, "title" | "meta" | "link" | "base" | "noscript" | "template");
@@ -238,14 +219,19 @@ impl Parser {
             self.enter_body();
         }
         let foreign = self.is_open("svg") || self.is_open("math");
-        if !foreign {
-            self.close_implied(tag);
-            if is_table_part(tag) && !self.is_open("table") {
-                return;
-            }
+        if !foreign && !self.prepare_for(tag) {
+            return;
+        }
+        if !self.in_head && !foreign && reopens_formatting(tag) {
+            self.reopen_formatting();
         }
 
         let id = self.insert(tag, &tokens.attrs);
+        match tag {
+            "link" => self.link_element(id),
+            "form" => self.form = Some(id),
+            _ => {}
+        }
         let is_raw = matches!(tag, "title" | "textarea" | "iframe" | "noembed" | "noframes" | "xmp");
         if is_raw && !foreign {
             let raw = tokens.raw_text(tag);
@@ -255,73 +241,200 @@ impl Parser {
                 "xmp" => self.doc.append_text(id, |out| out.push_str(raw)),
                 _ => {}
             }
-            // Close it right here; the end tag that follows then does nothing.
+            // The end tag is next, and has nothing left to do.
+            tokens.next();
             return;
         }
         if matches!(tag, "pre" | "listing") {
             tokens.skip_newline();
         }
-        if !is_void(tag) && !(foreign && self_closing) && self.stack.len() < MAX_DEPTH {
-            self.stack.push(id);
+        let is_complete = is_void(tag) || foreign && self_closing;
+        if !is_complete && self.push(id) && !foreign {
+            if is_formatting(tag) {
+                self.add_formatting(id);
+            } else if has_own_formatting(tag) {
+                self.formatting.push(None);
+            }
         }
     }
 
-    /// Closes elements whose end tag may be omitted before `tag`, and opens a
-    /// table row when a cell needs one.
-    fn close_implied(&mut self, tag: &str) {
-        if closes_p(tag) {
-            self.close(|t| t == "p", |t| is_scope(t) || t == "button");
+    /// Applies the attributes of `<html>` and `<body>`, which exist from the
+    /// start. Only the first tag counts.
+    fn keep_attrs(&mut self, element: NodeId, tokens: &Tokenizer) {
+        let (name, _) = self.doc.intern("html");
+        let source = self.doc.new_element(name, &tokens.attrs, decode_attr);
+        self.doc.copy_attrs(source, element);
+    }
+
+    fn style_element(&mut self, tokens: &mut Tokenizer) {
+        let attr = |name: &str| {
+            let mut value = String::new();
+            let found = tokens.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            decode_attr(found.map_or("", |(_, value)| value), &mut value);
+            value
+        };
+        let (media, kind) = (attr("media"), attr("type"));
+        let text = tokens.raw_text("style").to_string();
+        tokens.next();
+        let is_css = kind.is_empty() || kind.eq_ignore_ascii_case("text/css");
+        if is_css && !self.is_open("template") && !self.is_open("svg") {
+            self.doc.style_sources.push(StyleSource { text, is_link: false, media });
         }
+    }
+
+    fn link_element(&mut self, id: NodeId) {
+        let attr = |name| self.doc.attr(id, name).unwrap_or_default();
+        let has_rel = |rel: &str| attr("rel").split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case(rel));
+        let is_used = has_rel("stylesheet") && !has_rel("alternate") && self.doc.attr(id, "disabled").is_none();
+        if is_used && !attr("href").trim().is_empty() && !self.is_open("template") {
+            let source = StyleSource { text: attr("href").into(), is_link: true, media: attr("media").into() };
+            self.doc.style_sources.push(source);
+        }
+    }
+
+    /// Closes elements whose end tag may be left out before `tag`, and opens
+    /// those whose start tag may be. Returns false if the tag is to be ignored.
+    fn prepare_for(&mut self, tag: &str) -> bool {
+        // Forms cannot contain other forms.
+        if tag == "form" && self.form.is_some() && !self.is_open("template") {
+            return false;
+        }
+        if tag != "col" {
+            self.close_columns();
+        }
+        if closes_p(tag) {
+            self.close_p();
+        }
+        let is = |t: &'static str| move |o: &str| o == t;
         match tag {
-            "li" => self.close(|t| t == "li", |t| is_scope(t) || matches!(t, "ul" | "ol" | "menu" | "dir")),
-            "dt" | "dd" => self.close(|t| t == "dt" || t == "dd", |t| is_scope(t) || t == "dl"),
-            "option" => self.close(|t| t == "option", |t| t != "option"),
-            "optgroup" => {
-                self.close(|t| t == "option", |t| t != "option");
-                self.close(|t| t == "optgroup", |t| t != "optgroup");
+            "li" => _ = self.close(is("li"), |t| is_special(t) && !matches!(t, "address" | "div" | "p")),
+            "dt" | "dd" => {
+                _ = self.close(|t| t == "dt" || t == "dd", |t| is_special(t) && !matches!(t, "address" | "div" | "p"));
             }
-            "a" | "nobr" => self.close(|t| t == tag, is_special),
-            "button" => self.close(|t| t == "button", is_scope),
-            _ if is_heading(tag) => {
-                self.close(is_heading, |t| !is_heading(t));
-            }
-            _ if is_table_part(tag) => {
-                self.close(|t| t == "caption" || t == "colgroup" && tag != "col", |t| t == "table");
-                let cell = |t: &str| t == "td" || t == "th";
-                match tag {
-                    "td" | "th" => {
-                        self.close(cell, |t| t == "table" || t == "tr");
-                        let open = self.stack.iter().rev().map(|n| self.doc.tag(*n));
-                        if open.into_iter().find(|t| *t == "tr" || *t == "table") == Some("table") {
-                            let row = self.insert("tr", &[]);
-                            self.stack.push(row);
-                        }
-                    }
-                    "tr" => self.close(|t| t == "tr", |t| t == "table"),
-                    "tbody" | "thead" | "tfoot" => {
-                        self.close(|t| matches!(t, "tbody" | "thead" | "tfoot"), |t| t == "table");
-                        self.close(|t| t == "tr", |t| t == "table");
-                    }
-                    _ => {}
+            "option" | "optgroup" | "hr" => {
+                if self.current_tag() == "option" {
+                    self.close_from(self.stack.len() - 1);
+                }
+                if tag == "optgroup" && self.current_tag() == "optgroup" {
+                    self.close_from(self.stack.len() - 1);
                 }
             }
+            "a" => {
+                if let Some(id) = self.find_formatting("a") {
+                    self.close_formatting("a");
+                    self.formatting.retain(|f| *f != Some(id));
+                    self.stack.retain(|n| *n != id);
+                }
+            }
+            "nobr" => {
+                self.reopen_formatting();
+                if self.find_open(is("nobr"), is_scope).is_some() {
+                    self.close_formatting("nobr");
+                }
+            }
+            "button" => _ = self.close(is("button"), is_scope),
+            _ if is_heading(tag) && is_heading(self.current_tag()) => self.close_from(self.stack.len() - 1),
+            // A table inside another's row, without a cell, replaces it.
+            "table" => _ = self.close(is("table"), |t| t != "table" && is_scope(t)),
+            _ if is_table_part(tag) => return self.prepare_for_table_part(tag),
             _ => {}
         }
+        true
+    }
+
+    fn prepare_for_table_part(&mut self, tag: &str) -> bool {
+        if self.find_open(|t| t == "table", |t| t == "template").is_none() {
+            return false;
+        }
+        // Which of the open table parts end before this one.
+        let ends = |open: &str| match tag {
+            "td" | "th" => !matches!(open, "tr" | "tbody" | "thead" | "tfoot"),
+            "tr" => !matches!(open, "tbody" | "thead" | "tfoot"),
+            "col" => open != "colgroup",
+            _ => true,
+        };
+        while let Some(index) = self.find_open(is_table_part, |t| t == "table") {
+            if !ends(self.doc.tag(self.stack[index])) {
+                break;
+            }
+            self.close_from(index);
+        }
+        // Whatever else was open inside the table ends as well.
+        if let Some(index) = self.find_open(|t| is_table_context(t) || is_table_part(t), |_| false) {
+            self.close_from(index + 1);
+        }
+        let mut needed: &[&str] = match tag {
+            "td" | "th" => &["tbody", "tr"],
+            "tr" => &["tbody"],
+            "col" => &["colgroup"],
+            _ => &[],
+        };
+        match self.current_tag() {
+            "tbody" | "thead" | "tfoot" => needed = needed.get(1..).unwrap_or_default(),
+            "tr" | "colgroup" => needed = &[],
+            _ => {}
+        }
+        needed.iter().for_each(|tag| self.open_implied(tag));
+        true
+    }
+
+    /// A column group ends at anything that is not a column.
+    fn close_columns(&mut self) {
+        if self.current_tag() == "colgroup" {
+            self.close_from(self.stack.len() - 1);
+        }
+    }
+
+    fn close_p(&mut self) {
+        self.close(|t| t == "p", |t| is_scope(t) || t == "button");
     }
 
     fn end_tag(&mut self, name: &str) {
         let (_, tag) = self.doc.intern(name);
         match &*tag {
-            "head" if self.in_head => self.enter_body(),
-            "html" | "head" | "body" => {}
+            "head" if self.in_head => return self.enter_body(),
+            "html" | "head" | "body" => return,
+            _ => {}
+        }
+        if self.in_head && !matches!(&*tag, "title" | "noscript" | "template") {
+            if &*tag != "br" {
+                return;
+            }
+            self.enter_body();
+        }
+        match &*tag {
             "br" => {
+                self.reopen_formatting();
                 self.insert("br", &[]);
             }
-            "table" => self.close(|t| t == "table", |t| t == "template"),
-            t if is_heading(t) => self.close(is_heading, is_scope),
-            t if is_table_part(t) => self.close(|o| o == t, |o| o == "table"),
-            t if is_special(t) => self.close(|o| o == t, is_scope),
-            t => self.close(|o| o == t, is_special),
+            "p" => {
+                // Without an open paragraph, this makes an empty one.
+                if self.find_open(|t| t == "p", |t| is_scope(t) || t == "button").is_none() {
+                    self.insert("p", &[]);
+                } else {
+                    self.close_p();
+                }
+            }
+            "form" => {
+                // Only the form itself ends. What is open inside stays open.
+                self.form = None;
+                if let Some(index) = self.find_open(|t| t == "form", is_scope) {
+                    while closes_implicitly(self.current_tag()) {
+                        self.close_from(self.stack.len() - 1);
+                    }
+                    if index < self.stack.len() {
+                        self.stack.remove(index);
+                    }
+                }
+            }
+            "li" => _ = self.close(|t| t == "li", |t| is_scope(t) || matches!(t, "ul" | "ol")),
+            t if is_heading(t) => _ = self.close(is_heading, is_scope),
+            t if is_table_context(t) || is_table_part(t) => {
+                _ = self.close(|o| o == t, |o| matches!(o, "table" | "template"));
+            }
+            t if is_formatting(t) => self.close_formatting(t),
+            t if is_special(t) => _ = self.close(|o| o == t, is_scope),
+            t => _ = self.close(|o| o == t, is_special),
         }
     }
 }
@@ -380,18 +493,45 @@ mod tests {
 
     #[test]
     fn misnested_tags() {
-        assert_eq!(tree("<div><b>a<div>b</b>c</div>d</b></div>e"), "div(b(adiv(bc)d))e");
-        assert_eq!(tree("</div>a<br></br>b</p>"), "abr()br()b");
+        assert_eq!(tree("<div><b>a<div>b</b>c</div>d</b></div>e"), "div(b(a)div(b(b)c)d)e");
+        assert_eq!(tree("</div>a<br></br>b</p>"), "abr()br()bp()");
         assert_eq!(tree("<a>1<a>2</a>3"), "a(1)a(2)3");
     }
 
     #[test]
     fn tables() {
-        assert_eq!(tree("<table> <td>a<td>b<tr><th>c</table>d"), "table(tr(td(a)td(b))tr(th(c)))d");
+        assert_eq!(tree("<table> <td>a<td>b<tr><th>c</table>d"), "table(tbody(tr(td(a)td(b))tr(th(c))))d");
         assert_eq!(tree("<table><tbody><tr><td><p>a</td></tr></table>"), "table(tbody(tr(td(p(a)))))");
-        assert_eq!(tree("<table><tr><div>x</div><td>a</table>"), "div(x)table(tr(td(a)))");
-        assert_eq!(tree("<table><td><table><td>a</table>b</table>"), "table(tr(td(table(tr(td(a)))b)))");
+        assert_eq!(tree("<table><tr><div>x</div><td>a</table>"), "div(x)table(tbody(tr(td(a))))");
+        assert_eq!(tree("<table><td><table><td>a</table>b</table>"), "table(tbody(tr(td(table(tbody(tr(td(a))))b))))");
         assert_eq!(tree("<td>a"), "a");
+    }
+
+    #[test]
+    fn broken_forms_and_blocks() {
+        assert_eq!(tree("<div><form>a</div><form>b</form>c<form>d</form>"), "div(form(a))bcform(d)");
+        assert_eq!(tree("<form><div></form>a</div>b"), "form(div(a))b");
+        assert_eq!(tree("<b><p>a</b>b</p>c"), "b()p(b(a)b)c");
+        assert_eq!(tree("<a href=x>1<div>2<a href=y>3</div>4"), "a(1)div(a(2)a(3))a(4)");
+        assert_eq!(tree("<p><i>a<p>b"), "p(i(a))p(i(b))");
+    }
+
+    #[test]
+    fn html_and_body_attributes() {
+        let doc = parse("<html class=a><body class=b><p><body class=c id=d>");
+        let class = |tag| doc.attr(doc.find(tag).unwrap(), "class");
+        assert_eq!((class("html"), class("body")), (Some("a"), Some("b")));
+    }
+
+    #[test]
+    fn style_sources() {
+        let doc = parse(
+            "<link rel='Stylesheet x' href=a.css media=print><link rel='alternate stylesheet' href=b.css>
+             <style>p{content:'</p>'}</style><body><style type=text/less>x</style><link rel=stylesheet href=c.css>",
+        );
+        let sources: Vec<_> =
+            doc.style_sources.iter().map(|s| (s.text.as_str(), s.is_link, s.media.as_str())).collect();
+        assert_eq!(sources, [("a.css", true, "print"), ("p{content:'</p>'}", false, ""), ("c.css", true, "")]);
     }
 
     #[test]

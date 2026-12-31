@@ -2,7 +2,25 @@
 
 use crate::font::{Face, Fonts};
 
+/// The lowest three bytes are red, green and blue. The highest is how
+/// transparent the colour is, so that plain `0xRRGGBB` numbers are opaque.
 pub type Color = u32;
+
+pub const TRANSPARENT: Color = 0xff00_0000;
+
+/// Channels go from 0 to 255, alpha from 0 to 1. Others are clamped.
+pub fn rgba(red: f32, green: f32, blue: f32, alpha: f32) -> Color {
+    let byte = |n: f32| u32::from(n.round() as u8);
+    match 255 - byte(alpha * 255.0) {
+        255 => TRANSPARENT,
+        transparency => transparency << 24 | byte(red) << 16 | byte(green) << 8 | byte(blue),
+    }
+}
+
+/// From 0 for invisible to 255 for opaque.
+fn opacity(color: Color) -> u32 {
+    255 - (color >> 24)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -56,7 +74,11 @@ impl<'a> Canvas<'a> {
     pub fn fill(&mut self, rect: Rect, color: Color) {
         let [left, top, right, bottom] = bounds(rect, self.clip);
         for row in self.pixels.chunks_exact_mut(self.width.max(1)).take(bottom).skip(top) {
-            row[left..right].fill(color);
+            match opacity(color) {
+                0 => return,
+                255 => row[left..right].fill(color),
+                alpha => row[left..right].iter_mut().for_each(|p| *p = blend(*p, color, alpha)),
+            }
         }
     }
 
@@ -71,6 +93,9 @@ impl<'a> Canvas<'a> {
     /// Draws one line of text and returns the x position after it.
     pub fn text(&mut self, fonts: &mut Fonts, at: (f32, f32), face: Face, size: f32, color: Color, text: &str) -> f32 {
         let (mut x, baseline) = (at.0, at.1.round() as i32);
+        if size < 1.0 {
+            return x;
+        }
         for c in text.chars() {
             if x >= self.clip[2] as f32 {
                 break;
@@ -95,7 +120,7 @@ impl<'a> Canvas<'a> {
         for (x, &alpha) in (left..).zip(coverage) {
             if alpha > 0 && x >= clip_left && x < right {
                 let pixel = &mut self.pixels[row + x as usize];
-                *pixel = blend(*pixel, color, u32::from(alpha));
+                *pixel = blend(*pixel, color, u32::from(alpha) * opacity(color) / 255);
             }
         }
     }

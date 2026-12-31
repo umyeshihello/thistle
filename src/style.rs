@@ -1,161 +1,347 @@
-//! How each element looks. For now this is only the user agent style sheet
-//! (WHATWG HTML section 15), written as code; author CSS would be applied on
-//! top of it in `compute`.
+//! Decides how each element looks: finds the rules that match it and applies
+//! them in order (CSS Cascading and Inheritance Level 4).
 
-use crate::canvas::Color;
-use crate::dom::{Document, NodeId};
-use crate::font::Face;
+mod computed;
+mod hints;
+mod variables;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Align {
-    Left,
-    Center,
-    Right,
+use crate::css::{
+    Declaration, Filter, Index, Key, Keyword, Matcher, MediaList, Rule, Stylesheet, Value, Viewport, longhands,
+    parse_declarations, parse_value,
+};
+use crate::dom::{Document, NodeId, ROOT};
+use computed::Units;
+pub use computed::{Align, Display, Distribute, Length, LineHeight, Marker, Position, Side, Style, Vertical};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
+use variables::{Scope, substitute};
+
+static DEFAULTS: LazyLock<Stylesheet> = LazyLock::new(|| Stylesheet::parse(include_str!("style/ua.css")));
+
+/// A style sheet as used by one page. Pages can share the parsed rules.
+#[derive(Clone)]
+pub struct Sheet {
+    pub rules: Arc<Stylesheet>,
+    /// All of these have to match, from `<link media>` and `@import`.
+    pub media: Vec<MediaList>,
 }
 
+/// The window that a page is shown in, in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Display {
-    None,
-    Inline,
-    Block,
-    ListItem,
-    Table,
+pub struct Window {
+    pub width: f32,
+    pub height: f32,
+    /// Device pixels per CSS pixel.
+    pub scale: f32,
 }
 
-/// The properties that children inherit.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Style {
-    /// Font size in pixels.
-    pub size: f32,
-    pub color: Color,
-    pub align: Align,
-    pub bold: bool,
-    pub italic: bool,
-    pub mono: bool,
-    pub underline: bool,
-    pub strike: bool,
-    /// Whether whitespace is preserved.
-    pub pre: bool,
-    /// How far text is raised above the baseline, in pixels.
-    pub raise: f32,
+/// The styles of all elements in a document. Equal ones are stored once.
+pub struct Styles {
+    /// Index into `unique` for each node.
+    by_node: Vec<u32>,
+    unique: Vec<Style>,
 }
 
-/// The properties that apply to one element only. Lengths are in pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BoxStyle {
-    pub display: Display,
-    /// Space above and below.
-    pub margin: f32,
-    /// Space on the left, and on the right.
-    pub indent: (f32, f32),
-}
-
-const LINK_COLOR: Color = 0x0645ad;
-
-impl Style {
-    pub fn root(font_size: f32) -> Style {
-        Style {
-            size: font_size,
-            color: 0x202122,
-            align: Align::Left,
-            bold: false,
-            italic: false,
-            mono: false,
-            underline: false,
-            strike: false,
-            pre: false,
-            raise: 0.0,
-        }
-    }
-
-    pub fn face(&self) -> Face {
-        match self {
-            Style { mono: true, .. } => Face::Mono,
-            Style { bold: true, .. } => Face::Bold,
-            Style { italic: true, .. } => Face::Italic,
-            _ => Face::Regular,
-        }
+impl Styles {
+    pub fn get(&self, id: NodeId) -> &Style {
+        &self.unique[self.by_node[id as usize] as usize]
     }
 }
 
-/// Computes an element's style from its parent's.
-pub fn compute(doc: &Document, id: NodeId, parent: &Style) -> (Style, BoxStyle) {
-    use Display::*;
-    let mut s = *parent;
-    let em = parent.size;
-    let mut display = Block;
-    let mut margin = 0.0;
-    let mut indent = (0.0, 0.0);
-    match doc.tag(id) {
-        "head" | "title" | "meta" | "link" | "base" | "template" | "datalist" | "iframe" | "svg" | "math" | "audio"
-        | "video" | "canvas" | "object" | "col" | "colgroup" | "area" | "param" | "rp" | "source" | "track"
-        | "noembed" | "noframes" | "dialog" => display = None,
+pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
+    let root = Style::root(16.0 * window.scale);
+    let units =
+        Units { scale: window.scale, rem: root.size, viewport_width: window.width, viewport_height: window.height };
+    let viewport = Viewport { width: window.width / window.scale, height: window.height / window.scale };
+    let mut rules = Vec::new();
+    add_rules(&mut rules, &DEFAULTS, viewport);
+    let default_count = rules.len() as u32;
+    for sheet in sheets.iter().filter(|s| s.media.iter().all(|m| m.matches(viewport))) {
+        add_rules(&mut rules, &sheet.rules, viewport);
+    }
+    let mut cascade = Cascade {
+        doc,
+        matcher: Matcher::new(doc),
+        index: Index::new((0..).zip(rules.iter().map(|(rule, _)| &rule.selector))),
+        rules,
+        default_count,
+        units,
+        unique: vec![root],
+        scopes: vec![None],
+        known: HashMap::new(),
+        ancestors: Vec::new(),
+        matched: Vec::new(),
+    };
 
-        "html" | "body" | "address" | "article" | "aside" | "div" | "footer" | "form" | "header" | "hgroup"
-        | "main" | "nav" | "section" | "search" | "legend" | "details" | "summary" | "figcaption" | "optgroup"
-        | "tbody" | "thead" | "tfoot" | "tr" | "td" => {}
-        "p" | "dl" => margin = em,
-        "blockquote" | "figure" => (margin, indent) = (em, (2.5 * em, 2.5 * em)),
-        "fieldset" => indent = (0.5 * em, 0.5 * em),
-        "ul" | "ol" | "menu" | "dir" => {
-            // Lists inside lists have no margins.
-            let nested = doc.ancestors(id).skip(1).any(|a| matches!(doc.tag(a), "ul" | "ol" | "menu" | "dir"));
-            margin = if nested { 0.0 } else { em };
-            indent.0 = 2.5 * em;
+    let mut by_node = vec![0; doc.len()];
+    for id in doc.descendants(ROOT) {
+        let parent = by_node[doc.parent(id).unwrap_or(ROOT) as usize];
+        // Text looks like its parent, and nothing inside a hidden element shows.
+        let same = doc.tag(id).is_empty() || cascade.unique[parent as usize].display == Display::None;
+        by_node[id as usize] = if same { parent } else { cascade.element(id, parent) };
+        if doc.parent(id) == Some(ROOT) {
+            cascade.units.rem = cascade.unique[by_node[id as usize] as usize].size;
         }
-        "li" => display = ListItem,
-        "dd" => indent.0 = 2.5 * em,
-        "center" | "caption" => s.align = Align::Center,
-        "h1" => heading(&mut s, &mut margin, 2.0, 0.67),
-        "h2" => heading(&mut s, &mut margin, 1.5, 0.83),
-        "h3" => heading(&mut s, &mut margin, 1.17, 1.0),
-        "h4" => heading(&mut s, &mut margin, 1.0, 1.33),
-        "h5" => heading(&mut s, &mut margin, 0.83, 1.67),
-        "h6" => heading(&mut s, &mut margin, 0.75, 2.0),
-        "pre" | "listing" | "xmp" | "plaintext" => {
-            (s.pre, s.mono, s.size) = (true, true, em * 0.85);
-            margin = em;
-        }
-        "hr" => margin = 0.5 * em,
-        "table" => {
-            // Alignment does not carry over into tables.
-            (display, s.align) = (Table, Align::Left);
-        }
-        "th" => (s.bold, s.align) = (true, Align::Center),
+    }
+    Styles { by_node, unique: cascade.unique }
+}
 
-        tag => {
-            display = Inline;
-            match tag {
-                "a" if doc.attr(id, "href").is_some() => (s.color, s.underline) = (LINK_COLOR, true),
-                "b" | "strong" => s.bold = true,
-                "i" | "em" | "cite" | "dfn" | "var" => s.italic = true,
-                "u" | "ins" => s.underline = true,
-                "s" | "strike" | "del" => s.strike = true,
-                "code" | "kbd" | "samp" | "tt" => (s.mono, s.size) = (true, em * 0.85),
-                "small" => s.size = em * 0.83,
-                "big" => s.size = em * 1.2,
-                "sup" => (s.size, s.raise) = (em * 0.75, s.raise + em * 0.35),
-                "sub" => (s.size, s.raise) = (em * 0.75, s.raise - em * 0.15),
-                _ => {}
+/// A rule and the sheet that has its declarations.
+type SheetRule<'a> = (&'a Rule, &'a Stylesheet);
+
+/// Adds the rules of a sheet that apply in this window.
+fn add_rules<'a>(rules: &mut Vec<SheetRule<'a>>, sheet: &'a Stylesheet, viewport: Viewport) {
+    let mut media: Vec<bool> = Vec::with_capacity(sheet.media.len());
+    for block in &sheet.media {
+        let parent = block.parent.is_none_or(|p| media[usize::from(p)]);
+        media.push(parent && block.query.matches(viewport));
+    }
+    let applies = |rule: &&Rule| rule.media.is_none_or(|m| media[usize::from(m)]);
+    rules.extend(sheet.rules.iter().filter(applies).map(|rule| (rule, sheet)));
+}
+
+struct Cascade<'a> {
+    doc: &'a Document,
+    matcher: Matcher<'a>,
+    /// The rules of all sheets in order, starting with the defaults.
+    rules: Vec<SheetRule<'a>>,
+    default_count: u32,
+    index: Index,
+    units: Units,
+    unique: Vec<Style>,
+    /// The custom properties that go with each unique style.
+    scopes: Vec<Option<Rc<Scope>>>,
+    /// Unique styles by parent style and matching rules. Elements that agree in
+    /// these look the same, which spares computing and storing most styles.
+    known: HashMap<(u32, Box<[u32]>), u32>,
+    /// The element being styled and its ancestors, each with a filter of what
+    /// there is from it upwards.
+    ancestors: Vec<(NodeId, Filter)>,
+    /// Matching rules as (is from the page, specificity, number), which sorts
+    /// them by strength. Kept to reuse the memory.
+    matched: Vec<(bool, u32, u32)>,
+}
+
+impl<'a> Cascade<'a> {
+    /// Returns the index of the element's style.
+    fn element(&mut self, id: NodeId, parent: u32) -> u32 {
+        self.match_rules(id);
+        let rules: Box<[u32]> = self.matched.iter().map(|(_, _, rule)| *rule).collect();
+        let hints = hints::declarations(self.doc, id);
+        let inline = self.doc.attr(id, "style").map(parse_declarations).unwrap_or_default();
+        if hints.is_empty() && inline.is_empty() {
+            if let Some(&index) = self.known.get(&(parent, rules.clone())) {
+                return index;
+            }
+            let index = self.compute(parent, &rules, &[], &[]);
+            self.known.insert((parent, rules), index);
+            return index;
+        }
+        self.compute(parent, &rules, &hints, &inline)
+    }
+
+    /// Fills `matched` with the rules for an element, the weakest first.
+    fn match_rules(&mut self, id: NodeId) {
+        let doc = self.doc;
+        self.matched.clear();
+        let classes = doc.attr(id, "class").unwrap_or_default();
+        let named = [Key::Tag(doc.tag(id))]
+            .into_iter()
+            .chain(doc.attr(id, "id").map(Key::Id))
+            .chain(classes.split_ascii_whitespace().map(Key::Class));
+
+        // Elements come in document order, so everything up to the parent is
+        // still on the stack.
+        while self.ancestors.last().is_some_and(|(n, _)| Some(*n) != doc.parent(id)) {
+            self.ancestors.pop();
+        }
+        let filter = self.ancestors.last().map_or(Filter::default(), |(_, filter)| *filter);
+        let mut inner = filter;
+        named.clone().for_each(|key| inner.add(key));
+        self.ancestors.push((id, inner));
+
+        for key in named.chain(doc.attr_names(id).map(Key::Attr)).chain([Key::Any]) {
+            for number in self.index.candidates(key) {
+                let (rule, _) = self.rules[number as usize];
+                if filter.may_match(&rule.ancestors) && self.matcher.matches(&rule.selector, id) {
+                    // The defaults are weaker than any other rule.
+                    let is_from_page = number >= self.default_count;
+                    self.matched.push((is_from_page, rule.selector.specificity, number));
+                }
             }
         }
+        self.matched.sort_unstable();
+        // An element can list the same class twice.
+        self.matched.dedup();
     }
-    if doc.attr(id, "hidden").is_some() {
-        display = None;
+
+    fn declarations(&self, number: u32) -> &'a [Declaration] {
+        let (rule, sheet) = self.rules[number as usize];
+        &sheet.declarations[rule.declarations.start as usize..rule.declarations.end as usize]
     }
-    if display != Inline {
-        match doc.attr(id, "align").map(str::to_ascii_lowercase).as_deref() {
-            Some("center" | "middle") if display != Table => s.align = Align::Center,
-            Some("right") if display != Table => s.align = Align::Right,
-            Some("left") => s.align = Align::Left,
-            _ => {}
+
+    fn compute(&mut self, parent: u32, rules: &[u32], hints: &[Declaration], inline: &[Declaration]) -> u32 {
+        let split = rules.partition_point(|n| *n < self.default_count);
+        // From weakest to strongest: the defaults, attributes such as `width`,
+        // the page's rules and the `style` attribute. Then again what is
+        // marked as important.
+        let mut ordered: Vec<&Declaration> = Vec::new();
+        let page_rules = |important: bool| {
+            let rules = rules[split..].iter().flat_map(|n| self.declarations(*n));
+            rules.chain(inline).filter(move |d| d.is_important() == important)
+        };
+        ordered.extend(rules[..split].iter().flat_map(|n| self.declarations(*n)));
+        ordered.extend(hints);
+        ordered.extend(page_rules(false));
+        ordered.extend(page_rules(true));
+
+        let scope = self.scope(parent, &ordered);
+        let parent_style = &self.unique[parent as usize];
+        let mut style = parent_style.inherit();
+        // Other properties can be relative to the font size, and borders and
+        // backgrounds to the text colour, so these two come first.
+        for only_first in [true, false] {
+            for declaration in &ordered {
+                let mut apply = |property, value: &Value| {
+                    use crate::css::Property::{Color, FontSize};
+                    if matches!(property, FontSize | Color) == only_first {
+                        style.apply(property, value, parent_style, &self.units);
+                    }
+                };
+                match declaration {
+                    Declaration::Known { property, value, .. } => apply(*property, value),
+                    Declaration::Pending { name, value, .. } => {
+                        let parsed = substitute(value, scope.as_deref()).and_then(|css| parse_value(name, &css));
+                        match parsed {
+                            Some(values) => values.iter().for_each(|(property, value)| apply(*property, value)),
+                            // Too late to fall back to an earlier declaration.
+                            None => {
+                                let unset = Value::Keyword(Keyword::Unset);
+                                longhands(name).into_iter().flatten().for_each(|p| apply(*p, &unset));
+                            }
+                        }
+                    }
+                    Declaration::Custom { .. } => {}
+                }
+            }
         }
+        // Floating and positioned elements are always blocks.
+        if style.float.is_some() || style.is_out_of_flow() {
+            style.display = match style.display {
+                Display::Inline | Display::InlineBlock => Display::Block,
+                Display::InlineFlex => Display::Flex,
+                Display::InlineTable => Display::Table,
+                display => display,
+            };
+        }
+        if style.is_out_of_flow() {
+            style.float = None;
+        }
+        self.unique.push(style);
+        self.scopes.push(scope);
+        self.unique.len() as u32 - 1
     }
-    (s, BoxStyle { display, margin, indent })
+
+    /// The custom properties of an element.
+    fn scope(&self, parent: u32, declarations: &[&Declaration]) -> Option<Rc<Scope>> {
+        let inherited = self.scopes[parent as usize].clone();
+        let custom = |d: &&Declaration| match d {
+            Declaration::Custom { name, value, .. } => Some((name.clone(), value.clone())),
+            _ => None,
+        };
+        // Later ones replace earlier ones.
+        let values: HashMap<_, _> = declarations.iter().filter_map(custom).collect();
+        if values.is_empty() { inherited } else { Some(Rc::new(Scope { parent: inherited, values })) }
+    }
 }
 
-fn heading(style: &mut Style, margin: &mut f32, size: f32, margin_ems: f32) {
-    style.size *= size;
-    style.bold = true;
-    *margin = style.size * margin_ems;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html::parse;
+
+    fn sheet(css: &str) -> Sheet {
+        Sheet { rules: Arc::new(Stylesheet::parse(css)), media: Vec::new() }
+    }
+
+    /// The style of the element with the id "x".
+    fn style_of(html: &str, css: &[&str]) -> Style {
+        let doc = parse(html);
+        let sheets: Vec<_> = css.iter().map(|css| sheet(css)).collect();
+        let styles = compute(&doc, &sheets, Window { width: 1600.0, height: 1200.0, scale: 2.0 });
+        let id = doc.descendants(ROOT).find(|n| doc.attr(*n, "id") == Some("x")).unwrap();
+        styles.get(id).clone()
+    }
+
+    #[test]
+    fn cascade_order() {
+        let color = |html, css: &[&str]| style_of(html, css).color;
+        let html = "<p id=x class='a a'>";
+        assert_eq!(color(html, &["p{color:#1} p{color:#111} p{color:#222}"]), 0x222222);
+        assert_eq!(color(html, &["#x{color:#111} .a{color:#222} p{color:#333}"]), 0x111111);
+        assert_eq!(color(html, &["p{color:#111}", "", "p{color:#222}"]), 0x222222);
+        assert_eq!(color(html, &["p{color:#111!important} #x{color:#222}"]), 0x111111);
+        assert_eq!(color("<p id=x style=color:#111>", &["#x{color:#222}"]), 0x111111);
+        assert_eq!(color("<p id=x style=color:#111>", &["p{color:#222!important}"]), 0x222222);
+        assert_eq!(color("<a href=y id=x>", &["a{color:#111}"]), 0x111111, "author rules beat the defaults");
+        assert_eq!(color("<p id=x>", &["@media (max-width:700px){p{color:#111}}", "p{color:#222}"]), 0x222222);
+        assert_eq!(color("<p id=x>", &["@media (min-width:700px){@media print{p{color:#111}}}"]), 0x202122);
+    }
+
+    #[test]
+    fn inheritance_and_units() {
+        let style = style_of(
+            "<div><p id=x>",
+            &[
+                "html{font-size:10px} div{font-size:2em;color:red;border:1px solid} p{margin:1em 1rem 10% 1vw;width:calc(50% - 5px)}",
+            ],
+        );
+        assert_eq!((style.size, style.color), (40.0, 0xff0000));
+        assert_eq!(style.border(0), 0.0, "borders are not inherited");
+        let margins = style.margin.map(|m| m.unwrap());
+        assert_eq!(
+            (margins[0].pixels, margins[1].pixels, margins[2].fraction, margins[3].pixels),
+            (40.0, 20.0, 0.1, 16.0)
+        );
+        assert_eq!(style.width, Some(Length { pixels: -10.0, fraction: 0.5 }));
+
+        let style =
+            style_of("<div><p id=x>", &["div{border:3px solid red;color:blue} p{border:inherit;color:initial}"]);
+        assert_eq!((style.border(3), style.border_color(3), style.color), (6.0, 0xff0000, 0));
+    }
+
+    #[test]
+    fn variables() {
+        let css = ":root{--c:#123456;--pad:4px 8px} p{padding:var(--pad);color:red;color:var(--c)} \
+            #x{background:var(--none,blue);display:inline;display:var(--none)}";
+        let style = style_of("<p id=x>", &[css]);
+        assert_eq!((style.color, style.background), (0x123456, 0x0000ff));
+        assert_eq!((style.padding[0].pixels, style.padding[1].pixels), (8.0, 16.0));
+        assert_eq!(style.display, Display::Inline);
+    }
+
+    #[test]
+    fn presentational_attributes() {
+        let html = "<table cellpadding=5><tr><td id=x width=50% bgcolor=#abc align=right nowrap>";
+        let style = style_of(html, &[]);
+        assert_eq!((style.background, style.align, style.wrap), (0xaabbcc, Align::Right, false));
+        assert_eq!((style.padding[0].pixels, style.width.unwrap().fraction), (10.0, 0.5));
+        assert_eq!(style_of(html, &["td{background:red;padding:0}"]).background, 0xff0000);
+    }
+
+    #[test]
+    fn decorations_reach_children() {
+        assert!(style_of("<u><b id=x style=text-decoration:none>", &[]).underline);
+        assert!(!style_of("<a href=y id=x>", &["a{text-decoration:none}"]).underline);
+        assert!(style_of("<div style=opacity:0><p id=x style=opacity:1>", &[]).is_hidden());
+        assert!(!style_of("<div style=visibility:hidden><p id=x style=visibility:visible>", &[]).is_hidden());
+    }
+
+    #[test]
+    fn equal_elements_share_a_style() {
+        let doc = parse(&("<ul>".to_string() + &"<li class=a><a href=x>y</a>".repeat(1000)));
+        let styles = compute(&doc, &[sheet(".a{color:red}")], Window { width: 100.0, height: 100.0, scale: 1.0 });
+        assert!(styles.unique.len() < 10, "{}", styles.unique.len());
+    }
 }

@@ -4,7 +4,8 @@ A small web browser with its own engine, written from scratch in Rust. No
 WebView, Chromium or WebKit. It runs on Linux and Windows.
 
 It loads Wikipedia, and you can follow links, search and go back and forward.
-There is no CSS, JavaScript or image support yet.
+It understands basic CSS, including external style sheets. There is no JavaScript
+or image support yet.
 
 ```sh
 cargo run --release -- wikipedia.com
@@ -29,10 +30,12 @@ for the TLS library.
 |---|---|
 | `url` | URL parsing and resolution (RFC 3986, WHATWG URL) |
 | `net` | HTTP/1.1 (RFC 9112), HTTP/2 (RFC 9113), HPACK (RFC 7541), gzip (RFC 1951/1952), redirects, connection reuse |
-| `html` | Tokenizer and tree builder (simplified WHATWG HTML) |
+| `loader` | Loading pages with their style sheets, `@import`, style sheet cache |
+| `html` | Tokenizer and tree builder, with the error recovery of the HTML standard |
 | `dom` | The document tree |
-| `style` | Default look of each element. Author CSS would go here. |
-| `layout` | Block, inline, list and table layout |
+| `css` | CSS parsing: syntax, selectors, properties, media queries |
+| `style` | The cascade: which rules apply to an element, and its resulting style. `ua.css` has the defaults. |
+| `layout` | Block, inline, float, flexbox, table and positioned layout, one file each |
 | `canvas`, `font` | Drawing pixels and text |
 | `editor`, `field`, `selection` | Editing text fields and selecting page text |
 | `form`, `page`, `browser` | Forms, navigation, history and input |
@@ -43,13 +46,25 @@ Libraries are used only for TLS (`rustls`), opening a window (`winit`,
 
 `cargo run --release --example bench <url>` times each stage for a page.
 
+## CSS support
+
+- **Syntax**: error recovery as in CSS Syntax Level 3, so broken rules are
+  skipped without affecting others. `@media`, `@import`, `@supports`, `var()`, `calc()`.
+- **Selectors**: types, classes, ids, attributes, all combinators, `:is()`,
+  `:not()`, `:where()`, `:nth-child()` and similar.
+- **Properties**: colours, fonts, text, backgrounds, borders, box sizes, lists,
+  `display` (block, inline, flex, table), `float`, `position`, `overflow`,
+  `visibility`, `opacity: 0`, and `translate`.
+- **Not supported yet**: grid, `::before` and `::after`, `:hover`, animations,
+  background images, `z-index`, rounded corners, shadows, sticky and fixed
+  positioning (fixed elements scroll with the page), cascade layer order.
+
 ## Limitations
 
 - No cookies, cache, downloads or file uploads.
 - Right-to-left text is drawn left to right, and Arabic letters are not joined.
 - Host names must be ASCII. Pages must be UTF-8 or windows-1252.
-- The HTML parser does not implement the adoption agency algorithm, so badly
-  misnested formatting tags can differ from other browsers.
+- Pages cannot be scrolled sideways, so `white-space: pre` wraps.
 
 ## License
 

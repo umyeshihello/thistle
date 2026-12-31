@@ -1,0 +1,72 @@
+/* The default look of HTML elements (WHATWG HTML section 15). */
+
+html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption,
+figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup, p,
+plaintext, pre, search, section, ul, xmp { display: block }
+
+head, title, meta, link, base, template, datalist, iframe, svg, math, audio, video, canvas, object, area, param, rp,
+source, track, noembed, noframes, col, colgroup, dialog:not([open]),
+details:not([open]) > :not(summary), input[type=hidden i], [hidden] { display: none }
+
+html { color: #202122 }
+body { margin: 8px }
+p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
+blockquote, figure { margin-left: 2.5em; margin-right: 2.5em }
+ul, ol, menu, dir { padding-left: 2.5em }
+ul, menu, dir { list-style-type: disc }
+ol { list-style-type: decimal }
+:is(ul, ol, menu, dir) ul, :is(ul, ol, menu, dir) ol { margin-top: 0; margin-bottom: 0 }
+li { display: list-item }
+summary { display: list-item; list-style-type: disc; padding-left: 1.2em }
+dd { margin-left: 2.5em }
+fieldset { margin: 0 2px; padding: .35em .75em .6em; border: 1px solid #a2a9b1 }
+hr { margin: .5em 0; border-top: 1px solid #a2a9b1 }
+center { text-align: -webkit-center }
+
+h1 { font-size: 2em; margin: .67em 0; font-weight: bold }
+h2 { font-size: 1.5em; margin: .83em 0; font-weight: bold }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
+h4 { margin: 1.33em 0; font-weight: bold }
+h5 { font-size: .83em; margin: 1.67em 0; font-weight: bold }
+h6 { font-size: .67em; margin: 2.33em 0; font-weight: bold }
+
+a:link { color: #0645ad; text-decoration: underline }
+b, strong { font-weight: bold }
+i, em, cite, dfn, var, address { font-style: italic }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+code, kbd, samp, tt, pre, listing, xmp, plaintext { font-family: monospace; font-size: .85em }
+pre code, pre kbd, pre samp, pre tt { font-size: 1em }
+pre, listing, xmp, plaintext { white-space: pre-wrap }
+small { font-size: smaller }
+big { font-size: larger }
+mark { background: #ff0; color: #000 }
+sub { vertical-align: sub; font-size: .75em }
+sup { vertical-align: super; font-size: .75em }
+nobr { white-space: nowrap }
+input, select, button, textarea { display: inline-block }
+
+table { display: table; border-spacing: 2px; text-align: start }
+thead { display: table-header-group }
+tbody { display: table-row-group }
+tfoot { display: table-footer-group }
+tr { display: table-row }
+thead, tbody, tfoot { vertical-align: middle }
+tr, td, th { vertical-align: inherit }
+td, th { display: table-cell; padding: 1px }
+th { font-weight: bold; text-align: center }
+caption { display: table-caption; text-align: center }
+table[border]:not([border="0"]) { border: 1px solid #a2a9b1 }
+table[border]:not([border="0"]) td, table[border]:not([border="0"]) th { border: 1px solid #a2a9b1 }
+
+[align=left i] { text-align: left }
+[align=right i] { text-align: right }
+[align=center i], [align=middle i] { text-align: -webkit-center }
+table[align] { text-align: start }
+table[align=left i], img[align=left i] { float: left }
+table[align=right i], img[align=right i] { float: right }
+table[align=center i] { margin-left: auto; margin-right: auto }
+[valign=top i] { vertical-align: top }
+[valign=bottom i] { vertical-align: bottom }
+[valign=baseline i] { vertical-align: baseline }
+[nowrap] { white-space: nowrap }

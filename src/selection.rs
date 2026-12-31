@@ -124,10 +124,11 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::html::parse;
+    use crate::style::Window;
 
     fn page(html: &str, width: f32) -> (Document, Layout, Fonts) {
         let (doc, mut fonts) = (parse(html), Fonts::default());
-        let layout = Layout::new(&doc, &mut fonts, width, 1.0);
+        let layout = Layout::new(&doc, &[], &mut fonts, Window { width, height: 500.0, scale: 1.0 });
         (doc, layout, fonts)
     }
 
