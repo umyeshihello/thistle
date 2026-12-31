@@ -1,0 +1,174 @@
+// Do not open a console window next to the browser on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::Arc;
+use thistle::browser::{Browser, Key, Pointer};
+use thistle::net::Client;
+use thistle::page::Page;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, Window, WindowId};
+
+/// A page that has finished loading in the background.
+struct Loaded(u64, Page);
+
+type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
+
+struct App {
+    browser: Browser,
+    modifiers: ModifiersState,
+    window: Option<(Rc<Window>, Surface)>,
+    title: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let event_loop = EventLoop::<Loaded>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let client = Arc::new(Client::default());
+    let mut browser = Browser::new(move |id, request| {
+        let (proxy, client) = (proxy.clone(), client.clone());
+        std::thread::spawn(move || {
+            // Sending fails only when the window has been closed.
+            let _ = proxy.send_event(Loaded(id, Page::load(&client, request)));
+        });
+    });
+    if let Some(url) = std::env::args().nth(1) {
+        browser.open(&url);
+    }
+    let mut app = App { browser, modifiers: ModifiersState::empty(), window: None, title: String::new() };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+impl App {
+    /// Brings the window up to date after any event.
+    fn update(&mut self) {
+        let Some((window, _)) = &self.window else { return };
+        let title = self.browser.window_title();
+        if title != self.title {
+            window.set_title(&title);
+            self.title = title;
+        }
+        window.set_cursor(match self.browser.pointer() {
+            Pointer::Default => CursorIcon::Default,
+            Pointer::Hand => CursorIcon::Pointer,
+            Pointer::Text => CursorIcon::Text,
+        });
+        if self.browser.needs_redraw {
+            window.request_redraw();
+        }
+    }
+
+    fn draw(&mut self) -> Result<(), softbuffer::SoftBufferError> {
+        let Some((window, surface)) = &mut self.window else { return Ok(()) };
+        let size = window.inner_size();
+        let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+            return Ok(()); // Minimised.
+        };
+        self.browser.resize(size.width as usize, size.height as usize, window.scale_factor() as f32);
+        surface.resize(width, height)?;
+        let mut buffer = surface.buffer_mut()?;
+        self.browser.draw(&mut buffer);
+        window.pre_present_notify();
+        buffer.present()
+    }
+
+    fn translate(&self, key: &WinitKey, text: Option<&str>) -> Option<Key> {
+        let (ctrl, alt) = (self.modifiers.control_key(), self.modifiers.alt_key());
+        // Right Alt can arrive as Ctrl+Alt, and is for typing.
+        if ctrl && !alt {
+            return match key.to_text()? {
+                "l" | "L" => Some(Key::EditAddress),
+                "r" | "R" => Some(Key::Reload),
+                "a" | "A" => Some(Key::SelectAll),
+                _ => None,
+            };
+        }
+        let WinitKey::Named(named) = key else {
+            let text = text?.chars().filter(|c| !c.is_control()).collect::<String>();
+            return (!alt || ctrl).then_some(Key::Text(text));
+        };
+        Some(match named {
+            NamedKey::ArrowLeft if alt => Key::Back,
+            NamedKey::ArrowRight if alt => Key::Forward,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Space => Key::Text(" ".into()),
+            NamedKey::F5 => Key::Reload,
+            NamedKey::F6 => Key::EditAddress,
+            NamedKey::BrowserBack => Key::Back,
+            NamedKey::BrowserForward => Key::Forward,
+            _ => return None,
+        })
+    }
+}
+
+impl ApplicationHandler<Loaded> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes =
+            Window::default_attributes().with_title("Thistle").with_inner_size(LogicalSize::new(1000, 700));
+        let window = Rc::new(event_loop.create_window(attributes).expect("could not create a window"));
+        let context = softbuffer::Context::new(event_loop.owned_display_handle()).expect("could not open the display");
+        let surface = Surface::new(&context, window.clone()).expect("could not draw into the window");
+        window.request_redraw();
+        self.window = Some((window, surface));
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, Loaded(id, page): Loaded) {
+        self.browser.loaded(id, page);
+        self.update();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => {
+                if let Err(error) = self.draw() {
+                    eprintln!("could not draw: {error}");
+                }
+                return;
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.browser.needs_redraw = true,
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(key) = self.translate(&event.logical_key, event.text.as_deref()) {
+                    self.browser.key(key);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.browser.mouse_moved(position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                MouseScrollDelta::LineDelta(_, lines) => self.browser.wheel(-lines),
+                MouseScrollDelta::PixelDelta(distance) => self.browser.scroll_by(-distance.y as f32),
+            },
+            WindowEvent::MouseInput { state, button, .. } => match (state, button) {
+                (ElementState::Pressed, MouseButton::Left) => self.browser.mouse_pressed(),
+                (ElementState::Released, MouseButton::Left) => self.browser.mouse_released(),
+                (ElementState::Pressed, MouseButton::Back) => self.browser.key(Key::Back),
+                (ElementState::Pressed, MouseButton::Forward) => self.browser.key(Key::Forward),
+                _ => {}
+            },
+            _ => return,
+        }
+        self.update();
+    }
+}

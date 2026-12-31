@@ -1,0 +1,28 @@
+[package]
+name = "thistle"
+version = "0.1.0"
+edition = "2024"
+description = "A small web browser engine written from scratch"
+license = "MIT"
+repository = "https://github.com/umyeshihello/thistle"
+
+[dependencies]
+# Glyph outlines and rasterising.
+ab_glyph = "0.2"
+# System fallback fonts are mapped, not read, so only the pages in use cost RAM.
+memmap2 = "0.9"
+# TLS. The protocols above it (HTTP/1.1, HTTP/2, HPACK, gzip) are in src/net.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+# A window and a pixel buffer to draw into.
+softbuffer = "0.4"
+winit = "0.30"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
