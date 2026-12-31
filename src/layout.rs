@@ -13,6 +13,18 @@ pub struct Item {
     pub rect: Rect,
     pub node: NodeId,
     pub kind: ItemKind,
+    /// What separates it from the item before.
+    pub gap: Gap,
+}
+
+/// What copied text has between two items.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gap {
+    #[default]
+    None,
+    Space,
+    /// Line breaks that are part of the page, not those from wrapping.
+    Lines(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +89,7 @@ struct Fragment {
     width: f32,
     /// Width of the space before it, which disappears at the start of a line.
     space: f32,
+    gap: Gap,
     /// Whether a line can be broken before it.
     can_break: bool,
     /// Extent above and below the baseline.
@@ -97,6 +110,8 @@ struct Flow {
     line_width: f32,
     /// Width of whitespace seen since the last fragment.
     space: Option<f32>,
+    /// Line breaks since the last fragment.
+    gap: Gap,
     /// Set by `<wbr>`.
     can_break: bool,
     /// A list marker waiting for the first line of its item.
@@ -114,6 +129,7 @@ impl Flow {
             line: Vec::new(),
             line_width: 0.0,
             space: None,
+            gap: Gap::Lines(1),
             can_break: false,
             marker: None,
         }
@@ -216,11 +232,7 @@ impl Layouter<'_> {
         }
         match (doc.tag(id), boxed.display) {
             ("br", _) => {
-                if flow.line.is_empty() {
-                    flow.apply_margin();
-                    flow.y += (ASCENT + DESCENT) * style.size;
-                }
-                self.finish_line(flow);
+                self.line_break(flow, style);
             }
             ("wbr", _) => flow.can_break = true,
             ("img", _) => {
@@ -241,7 +253,7 @@ impl Layouter<'_> {
                 flow.margin = flow.margin.max(boxed.margin);
                 flow.apply_margin();
                 let rect = Rect::new(flow.left, flow.y, flow.width, self.scale.max(1.0));
-                self.out.items.push(Item { rect, node: id, kind: ItemKind::Frame });
+                self.out.items.push(Item { rect, node: id, kind: ItemKind::Frame, gap: Gap::None });
                 flow.y += rect.h;
                 flow.margin = boxed.margin;
             }
@@ -278,11 +290,7 @@ impl Layouter<'_> {
         let mut start = span.start;
         for (i, line) in self.doc.str(span).split('\n').enumerate() {
             if i > 0 {
-                if flow.line.is_empty() {
-                    flow.apply_margin();
-                    flow.y += (ASCENT + DESCENT) * style.size;
-                }
-                self.finish_line(flow);
+                self.line_break(flow, style);
             }
             let end = start + line.len() as u32;
             self.word(flow, id, Span { start, end }, style);
@@ -351,7 +359,7 @@ impl Layouter<'_> {
         let (ascent, descent) = (height * 0.72, height * 0.28);
         let kind = ItemKind::Control(control);
         let width = width.min(flow.width);
-        let fragment = Fragment { node: id, kind, width, space: 0.0, can_break: true, ascent, descent };
+        let fragment = Fragment { node: id, kind, width, space: 0.0, gap: Gap::None, can_break: true, ascent, descent };
         self.place(flow, fragment);
     }
 
@@ -379,6 +387,7 @@ impl Layouter<'_> {
         let space = flow.space.take();
         fragment.can_break = space.is_some() | std::mem::take(&mut flow.can_break);
         fragment.space = space.unwrap_or(0.0);
+        fragment.gap = std::mem::take(&mut flow.gap).max(if space.is_some() { Gap::Space } else { Gap::None });
         let fits = |flow: &Flow, f: &Fragment| flow.line_width + f.space + f.width <= flow.width;
         if !flow.line.is_empty() && !fits(flow, &fragment) {
             // "link" and "," are separate fragments but must stay together, so
@@ -386,13 +395,13 @@ impl Layouter<'_> {
             let last_break = flow.line.iter().rposition(|f| f.can_break).filter(|i| *i > 0);
             if let (false, Some(i)) = (fragment.can_break, last_break) {
                 let mut tail = flow.line.split_off(i);
-                self.finish_line(flow);
+                self.wrap_line(flow);
                 tail[0].space = 0.0;
                 flow.line_width = tail.iter().map(|f| f.space + f.width).sum();
                 flow.line = tail;
             }
             if fragment.can_break || !fits(flow, &fragment) {
-                self.finish_line(flow);
+                self.wrap_line(flow);
             }
         }
         if flow.line.is_empty() {
@@ -402,8 +411,24 @@ impl Layouter<'_> {
         flow.line.push(fragment);
     }
 
-    /// Turns the current line, if there is one, into items.
+    /// Handles `<br>` and line breaks in preformatted text.
+    fn line_break(&mut self, flow: &mut Flow, style: &Style) {
+        if flow.line.is_empty() {
+            flow.apply_margin();
+            flow.y += (ASCENT + DESCENT) * style.size;
+        }
+        self.wrap_line(flow);
+        flow.gap = Gap::Lines(if let Gap::Lines(n) = flow.gap { n.saturating_add(1) } else { 1 });
+    }
+
+    /// Ends the line at the edge of a block.
     fn finish_line(&mut self, flow: &mut Flow) {
+        self.wrap_line(flow);
+        flow.gap = flow.gap.max(Gap::Lines(1));
+    }
+
+    /// Turns the current line, if there is one, into items.
+    fn wrap_line(&mut self, flow: &mut Flow) {
         flow.space = None;
         flow.can_break = false;
         if flow.line.is_empty() {
@@ -423,7 +448,7 @@ impl Layouter<'_> {
         if let Some((node, kind, width)) = flow.marker.take() {
             let size = if let ItemKind::Text { size, .. } = kind { size } else { 0.0 };
             let rect = Rect::new(flow.left - width, baseline - ASCENT * size, width, (ASCENT + DESCENT) * size);
-            self.out.items.push(Item { rect, node, kind });
+            self.out.items.push(Item { rect, node, kind, gap: Gap::None });
         }
         let first = self.out.items.len();
         for f in flow.line.drain(..) {
@@ -441,7 +466,7 @@ impl Layouter<'_> {
                 last.rect.w = x - last.rect.x;
                 continue;
             }
-            self.out.items.push(Item { rect, node: f.node, kind: f.kind });
+            self.out.items.push(Item { rect, node: f.node, kind: f.kind, gap: f.gap });
         }
         flow.line_width = 0.0;
         flow.y += ascent + descent;
@@ -495,7 +520,7 @@ impl Layouter<'_> {
             for (cell, left, right) in frames {
                 let (top, bottom) = (row_bottoms[cell.row], row_bottoms[cell.row + cell.rows]);
                 let rect = Rect::new(left, top, right - left + self.scale, bottom - top + self.scale);
-                self.out.items.push(Item { rect, node: cell.node, kind: ItemKind::Frame });
+                self.out.items.push(Item { rect, node: cell.node, kind: ItemKind::Frame, gap: Gap::None });
             }
         }
         flow.y = row_bottoms[table.rows];
@@ -651,7 +676,7 @@ fn text_kind(text: Text, style: &Style) -> ItemKind {
 fn text_fragment(node: NodeId, kind: ItemKind, width: f32, style: &Style) -> Fragment {
     let ascent = ASCENT * style.size + style.raise;
     let descent = DESCENT * style.size - style.raise;
-    Fragment { node, kind, width, space: 0.0, can_break: false, ascent, descent }
+    Fragment { node, kind, width, space: 0.0, gap: Gap::None, can_break: false, ascent, descent }
 }
 
 /// Chinese and Japanese can be broken between any two characters.

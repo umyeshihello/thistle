@@ -91,6 +91,25 @@ impl Fonts {
         text.chars().map(|c| self.advance(face, c)).sum::<f32>() * size
     }
 
+    /// The byte position of the character boundary closest to `x`, in ems.
+    /// `len` is the position after the last character.
+    pub fn offset_at(
+        &mut self,
+        face: Face,
+        mut x: f32,
+        chars: impl Iterator<Item = (usize, char)>,
+        len: usize,
+    ) -> usize {
+        for (i, c) in chars {
+            let advance = self.advance(face, c);
+            if x < advance / 2.0 {
+                return i;
+            }
+            x -= advance;
+        }
+        len
+    }
+
     fn measure(&mut self, face: Face, c: char) -> f32 {
         if is_invisible(c) {
             return 0.0;

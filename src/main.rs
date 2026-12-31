@@ -21,6 +21,9 @@ type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
 
 struct App {
     browser: Browser,
+    /// Opened when first used. On Linux it must stay open, because the program
+    /// that text was copied from is the one that hands it out.
+    clipboard: Option<arboard::Clipboard>,
     modifiers: ModifiersState,
     window: Option<(Rc<Window>, Surface)>,
     title: String,
@@ -40,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(url) = std::env::args().nth(1) {
         browser.open(&url);
     }
-    let mut app = App { browser, modifiers: ModifiersState::empty(), window: None, title: String::new() };
+    let mut app =
+        App { browser, clipboard: None, modifiers: ModifiersState::empty(), window: None, title: String::new() };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -78,11 +82,33 @@ impl App {
         buffer.present()
     }
 
-    fn translate(&self, key: &WinitKey, text: Option<&str>) -> Option<Key> {
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().inspect_err(|e| eprintln!("no clipboard: {e}")).ok();
+        }
+        self.clipboard.as_mut()
+    }
+
+    fn paste(&mut self) -> Option<Key> {
+        // Fails when there is nothing on the clipboard, or no text.
+        self.clipboard()?.get_text().ok().map(Key::Paste)
+    }
+
+    fn translate(&mut self, key: &WinitKey, text: Option<&str>) -> Option<Key> {
         let (ctrl, alt) = (self.modifiers.control_key(), self.modifiers.alt_key());
         // Right Alt can arrive as Ctrl+Alt, and is for typing.
+        if let WinitKey::Named(NamedKey::Insert) = key {
+            return match (ctrl, self.browser.shift) {
+                (true, false) => Some(Key::Copy),
+                (false, true) => self.paste(),
+                _ => None,
+            };
+        }
         if ctrl && !alt {
             return match key.to_text()? {
+                "c" | "C" => Some(Key::Copy),
+                "x" | "X" => Some(Key::Cut),
+                "v" | "V" => self.paste(),
                 "l" | "L" => Some(Key::EditAddress),
                 "r" | "R" => Some(Key::Reload),
                 "a" | "A" => Some(Key::SelectAll),
@@ -147,10 +173,19 @@ impl ApplicationHandler<Loaded> for App {
                 return;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.browser.needs_redraw = true,
-            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                self.browser.shift = self.modifiers.shift_key();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if let Some(key) = self.translate(&event.logical_key, event.text.as_deref()) {
                     self.browser.key(key);
+                }
+                if let Some(text) = self.browser.copied.take()
+                    && let Some(clipboard) = self.clipboard()
+                    && let Err(error) = clipboard.set_text(text)
+                {
+                    eprintln!("could not copy: {error}");
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {

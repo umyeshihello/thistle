@@ -3,13 +3,16 @@
 
 use crate::canvas::{Canvas, Color, Rect};
 use crate::dom::NodeId;
-use crate::editor::Editor;
+use crate::editor::{Editor, word_at};
+use crate::field::{Colors, Field};
 use crate::font::{ASCENT, DESCENT, Face, Fonts};
 use crate::form::{self, Control};
 use crate::layout::{Item, ItemKind, Text};
 use crate::net::Request;
 use crate::page::Page;
+use crate::selection::{Position, Selection};
 use crate::url::Url;
+use std::time::{Duration, Instant};
 
 const START_PAGE: &str = "<title>New tab</title><h1>Thistle</h1>
     <p>Type an address above, or try <a href=\"https://www.wikipedia.com/\">Wikipedia</a>.";
@@ -28,6 +31,12 @@ const FAINT: Color = 0xa2a9b1;
 const CHROME: Color = 0xeaecf0;
 const FOCUS: Color = 0x3366cc;
 const SELECTION: Color = 0xb3d4fc;
+const FIELD_COLORS: Colors =
+    Colors { background: WHITE, text: TEXT, border: FAINT, focused_border: FOCUS, selection: SELECTION };
+
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+/// How far the mouse may move, in unscaled pixels, before a click is a drag.
+const CLICK_DISTANCE: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -50,6 +59,10 @@ pub enum Key {
     Reload,
     EditAddress,
     SelectAll,
+    /// Puts the selected text into `Browser::copied`.
+    Copy,
+    Cut,
+    Paste(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +86,32 @@ enum Entry {
     Page(Page),
     /// A different position on the page that is current when this is reached.
     Position(Url, f32),
+}
+
+/// What moving the mouse does while its button is down.
+#[derive(Clone, Copy)]
+enum Drag {
+    Nothing,
+    /// Moves the scroll bar, held this far from the top of its thumb.
+    ScrollBar(f32),
+    /// Selects text on the page. Without a drag, `clicked` is clicked.
+    Page {
+        clicked: Option<NodeId>,
+    },
+    /// Selects text in the focused field.
+    Field {
+        select_all: bool,
+    },
+}
+
+/// The last time the mouse button was pressed.
+struct Press {
+    at: (f32, f32),
+    time: Instant,
+    /// 1, 2 or 3 for a single, double or triple click.
+    count: u8,
+    /// Whether it has turned into a drag.
+    moved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,10 +140,16 @@ pub struct Browser {
     height: usize,
     scale: f32,
     mouse: (f32, f32),
-    /// Where on the scroll bar's thumb it is being held.
-    dragging: Option<f32>,
+    drag: Drag,
+    last_press: Option<Press>,
+    /// Selected text on the page. Fields keep their own selection.
+    selection: Option<Selection>,
     /// The link under the mouse.
     hovered: Option<String>,
+    /// Whether the Shift key is down.
+    pub shift: bool,
+    /// Text for the caller to put on the clipboard.
+    pub copied: Option<String>,
     pub needs_redraw: bool,
 }
 
@@ -124,8 +169,12 @@ impl Browser {
             height: 600,
             scale: 1.0,
             mouse: (0.0, 0.0),
-            dragging: None,
+            drag: Drag::Nothing,
+            last_press: None,
+            selection: None,
             hovered: None,
+            shift: false,
+            copied: None,
             needs_redraw: true,
         }
     }
@@ -150,11 +199,12 @@ impl Browser {
         if self.hovered.is_some() {
             return Pointer::Hand;
         }
-        let over = self.hit(x, y).and_then(|n| form::control(&self.page.doc, n));
-        match over {
+        let node = self.hit(x, y);
+        match node.and_then(|n| form::control(&self.page.doc, n)) {
             Some(control) if control.is_editable() => Pointer::Text,
             Some(_) => Pointer::Hand,
             None if self.address_rect().contains(x, y) => Pointer::Text,
+            None if node.is_some_and(|n| self.page.doc.text_span(n).is_some()) => Pointer::Text,
             None => Pointer::Default,
         }
     }
@@ -209,7 +259,8 @@ impl Browser {
     }
 
     fn page_changed(&mut self) {
-        self.dragging = None;
+        self.drag = Drag::Nothing;
+        self.last_press = None;
         // Someone typing an address is not done with it yet.
         if matches!(self.focus, Focus::Control(..)) {
             self.focus = Focus::Page;
@@ -284,6 +335,7 @@ impl Browser {
     fn relayout(&mut self) {
         let width = self.width as f32 - SCROLLBAR * self.scale;
         self.page.layout(&mut self.fonts, width, self.scale);
+        self.selection = None;
         self.scroll_by(0.0);
     }
 
@@ -352,26 +404,72 @@ impl Browser {
 
     pub fn mouse_moved(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
-        if let (Some(grip), Some(thumb)) = (self.dragging, self.thumb()) {
-            let view = self.view();
-            let progress = (y - grip - view.y) / (view.h - thumb.h).max(1.0);
-            self.page.scroll = progress * (self.content_height() - view.h);
-            self.scroll_by(0.0);
-            return;
+        if let Some(press) = &mut self.last_press {
+            let distance = (x - press.at.0).abs().max((y - press.at.1).abs());
+            press.moved |= distance > CLICK_DISTANCE * self.scale;
+        }
+        match self.drag {
+            Drag::Nothing => self.update_hover(),
+            Drag::ScrollBar(grip) => {
+                let Some(thumb) = self.thumb() else { return };
+                let view = self.view();
+                let progress = (y - grip - view.y) / (view.h - thumb.h).max(1.0);
+                self.page.scroll = progress * (self.content_height() - view.h);
+                self.scroll_by(0.0);
+            }
+            Drag::Page { .. } | Drag::Field { .. } if !self.is_dragging() => {}
+            Drag::Page { .. } => {
+                // Past the edge, scroll by how far past it the mouse is.
+                let view = self.view();
+                self.scroll_by((y - view.y).min(0.0) + (y - view.y - view.h).max(0.0));
+                self.select_to_mouse();
+            }
+            Drag::Field { .. } => self.move_cursor_to_mouse(true),
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.last_press.as_ref().is_some_and(|p| p.moved)
+    }
+
+    pub fn mouse_released(&mut self) {
+        let drag = std::mem::replace(&mut self.drag, Drag::Nothing);
+        match drag {
+            Drag::Page { clicked: Some(node) } if !self.is_dragging() => self.click(node),
+            Drag::Field { select_all: true } if !self.is_dragging() => {
+                if let Focus::Address(editor) = &mut self.focus {
+                    editor.select_all();
+                    self.needs_redraw = true;
+                }
+            }
+            _ => {}
         }
         self.update_hover();
     }
 
-    pub fn mouse_released(&mut self) {
-        self.dragging = None;
+    /// Records a press and returns whether it is a single, double or triple click.
+    fn count_clicks(&mut self) -> u8 {
+        let (at, now) = (self.mouse, Instant::now());
+        let repeated = self.last_press.take().filter(|p| {
+            let near = (at.0 - p.at.0).abs().max((at.1 - p.at.1).abs()) <= CLICK_DISTANCE * self.scale;
+            near && !p.moved && now - p.time < DOUBLE_CLICK_TIME
+        });
+        let count = repeated.map_or(1, |p| p.count % 3 + 1);
+        self.last_press = Some(Press { at, time: now, count, moved: false });
+        count
     }
 
     pub fn mouse_pressed(&mut self) {
         let (x, y) = self.mouse;
+        let clicks = self.count_clicks();
         self.needs_redraw = true;
         if y < self.view().y {
             if self.address_rect().contains(x, y) {
+                let was_focused = matches!(self.focus, Focus::Address(_));
                 self.edit_address();
+                self.press_field(clicks, was_focused);
+                // The first click selects everything, unless it becomes a drag.
+                self.drag = Drag::Field { select_all: !was_focused };
                 return;
             }
             self.focus = Focus::Page;
@@ -387,23 +485,137 @@ impl Browser {
             && x >= thumb.x
         {
             if thumb.contains(x, y) {
-                self.dragging = Some(y - thumb.y);
+                self.drag = Drag::ScrollBar(y - thumb.y);
             } else {
                 self.scroll_by(self.view().h * if y < thumb.y { -0.9 } else { 0.9 });
             }
             return;
         }
-        self.focus = Focus::Page;
-        if let Some(node) = self.hit(x, y) {
-            self.click(node);
+        let node = self.hit(x, y);
+        if let Some(id) = node
+            && let Some(control) = form::control(&self.page.doc, id)
+        {
+            self.selection = None;
+            let was_focused = matches!(self.focus, Focus::Control(focused, _) if focused == id);
+            if !was_focused {
+                self.focus = Focus::Page;
+                self.activate(id);
+            } else if !control.is_editable() {
+                self.activate(id);
+            }
+            if control.is_editable() && matches!(self.focus, Focus::Control(..)) {
+                self.press_field(clicks, was_focused);
+                self.drag = Drag::Field { select_all: false };
+            }
+            return;
         }
+        self.focus = Focus::Page;
+        self.press_page(clicks, node);
+    }
+
+    /// Starts selecting text on the page.
+    fn press_page(&mut self, clicks: u8, node: Option<NodeId>) {
+        // Only the first of several clicks follows a link.
+        self.drag = Drag::Page { clicked: node.filter(|_| clicks == 1 && !self.shift) };
+        if self.shift && self.selection.is_some() {
+            self.select_to_mouse();
+            return;
+        }
+        let at = self.position_at_mouse();
+        let (Some(at), Some(layout)) = (at, self.page.current_layout()) else { return };
+        self.selection = match clicks {
+            1 => Some(Selection { anchor: at, focus: at }),
+            2 => Selection::word(layout, &self.page.doc, at),
+            _ => Selection::paragraph(layout, at),
+        };
+    }
+
+    fn position_at_mouse(&mut self) -> Option<Position> {
+        let ((x, y), view) = (self.mouse, self.view());
+        let y = y.clamp(view.y, view.y + view.h) - view.y + self.page.scroll;
+        Position::at(self.page.current_layout()?, &self.page.doc, &mut self.fonts, x, y)
+    }
+
+    fn select_to_mouse(&mut self) {
+        let position = self.position_at_mouse();
+        if let (Some(selection), Some(position)) = (&mut self.selection, position) {
+            selection.focus = position;
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Places the cursor in the focused field.
+    fn press_field(&mut self, clicks: u8, was_focused: bool) {
+        self.move_cursor_to_mouse(self.shift && was_focused);
+        if let Focus::Address(editor) | Focus::Control(_, editor) = &mut self.focus {
+            match clicks {
+                2 => editor.select(word_at(&editor.text, editor.cursor)),
+                3 => editor.select_all(),
+                _ => {}
+            }
+        }
+    }
+
+    fn move_cursor_to_mouse(&mut self, extend: bool) {
+        let Some(field) = self.focused_field() else { return };
+        if let Focus::Address(editor) | Focus::Control(_, editor) = &mut self.focus {
+            let offset = field.offset_at(&mut self.fonts, editor, self.mouse.0, self.mouse.1);
+            editor.move_to(offset, extend);
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Where the text field with the focus is, if there is one.
+    fn focused_field(&self) -> Option<Field> {
+        match &self.focus {
+            Focus::Page => None,
+            Focus::Address(_) => Some(self.address_field()),
+            Focus::Control(id, _) => {
+                let item = self.page.current_layout()?.items.iter().find(|i| i.node == *id)?;
+                let ItemKind::Control(control) = item.kind else { return None };
+                let y = item.rect.y + self.view().y - self.page.scroll;
+                control.is_editable().then(|| control_field(control, Rect { y, ..item.rect }, self.scale))
+            }
+        }
+    }
+
+    fn address_field(&self) -> Field {
+        let (rect, scale) = (self.address_rect(), self.scale);
+        Field { rect, size: FONT_SIZE * scale, scale, multiline: false, password: false }
+    }
+
+    /// Puts the selected text into `copied`. Returns whether there was any.
+    fn copy(&mut self) -> bool {
+        let field = match &self.focus {
+            Focus::Address(editor) => Some(editor),
+            Focus::Control(id, editor) => {
+                // Copying a password would reveal it.
+                if form::control(&self.page.doc, *id) == Some(Control::Password) {
+                    return false;
+                }
+                Some(editor)
+            }
+            Focus::Page => None,
+        };
+        let text = match (field, self.selection, self.page.current_layout()) {
+            (Some(editor), ..) => editor.text[editor.selection()].to_string(),
+            (None, Some(selection), Some(layout)) => selection.text(layout, &self.page.doc),
+            _ => return false,
+        };
+        // An empty selection leaves the clipboard alone.
+        if text.is_empty() {
+            return false;
+        }
+        self.copied = Some(text);
+        true
     }
 
     fn edit_address(&mut self) {
         if !matches!(self.focus, Focus::Address(_)) {
             let mut editor = Editor::new(self.shown_url());
-            editor.all_selected = true;
+            editor.select_all();
             self.focus = Focus::Address(editor);
+            self.selection = None;
         }
     }
 
@@ -470,8 +682,29 @@ impl Browser {
                 self.loading = None;
                 return;
             }
+            Key::Copy => {
+                self.copy();
+                return;
+            }
+            // Cutting is copying and then deleting the selection.
+            Key::Cut => {
+                let in_field = self.focused_field().is_some();
+                return if in_field && self.copy() {
+                    self.key(Key::Delete)
+                };
+            }
+            Key::Paste(text) => {
+                let multiline = match self.focused_field() {
+                    Some(field) => field.multiline,
+                    None => return,
+                };
+                let text = text.replace("\r\n", "\n");
+                let text = if multiline { text } else { text.replace(['\n', '\r'], "") };
+                return self.key(Key::Text(text));
+            }
             _ => {}
         }
+        let shift = self.shift;
         match &mut self.focus {
             Focus::Address(editor) => match key {
                 Key::Enter => {
@@ -480,8 +713,7 @@ impl Browser {
                         self.open(&input);
                     }
                 }
-                Key::SelectAll => editor.all_selected = true,
-                key => _ = editor.key(&key),
+                key => _ = editor.key(&key, shift),
             },
             Focus::Control(id, editor) => {
                 let id = *id;
@@ -489,13 +721,12 @@ impl Browser {
                 match key {
                     _ if control == Some(Control::Select) => self.select_key(id, &key),
                     Key::Enter if control == Some(Control::TextArea) => {
-                        editor.key(&Key::Text("\n".into()));
+                        editor.key(&Key::Text("\n".into()), shift);
                         self.page.doc.values.insert(id, editor.text.clone());
                     }
                     Key::Enter => self.submit(id),
-                    Key::SelectAll => editor.all_selected = true,
                     key => {
-                        if editor.key(&key) {
+                        if editor.key(&key, shift) {
                             self.page.doc.values.insert(id, editor.text.clone());
                         }
                     }
@@ -512,6 +743,7 @@ impl Browser {
                     Key::Home => self.scroll_by(-f32::MAX),
                     Key::End => self.scroll_by(f32::MAX),
                     Key::Backspace => self.go(false),
+                    Key::SelectAll => self.selection = self.page.current_layout().and_then(Selection::all),
                     _ => {}
                 }
             }
@@ -550,16 +782,29 @@ impl Browser {
             self.relayout();
             self.needs_redraw = false;
         }
+        if let Some(field) = self.focused_field()
+            && let Focus::Address(editor) | Focus::Control(_, editor) = &mut self.focus
+        {
+            field.reveal_cursor(&mut self.fonts, editor);
+        }
         let mut canvas = Canvas::new(pixels, self.width);
         let view = self.view();
         canvas.set_clip(view);
         canvas.fill(view, WHITE);
         let offset = view.y - self.page.scroll;
         let items = self.page.current_layout().map_or(&[][..], |l| &l.items);
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             let y = item.rect.y + offset;
             if y < view.y + view.h && y + item.rect.h > view.y {
                 let rect = Rect { y, ..item.rect };
+                if let Some(range) = self.selection.and_then(|s| s.range_in(i, item))
+                    && let ItemKind::Text { text: Text::Document(span), size, face, .. } = item.kind
+                {
+                    let text = &self.page.doc.str(span);
+                    let left = self.fonts.width(face, size, &text[..range.start]);
+                    let w = self.fonts.width(face, size, &text[range]);
+                    canvas.fill(Rect { x: rect.x + left, w, ..rect }, SELECTION);
+                }
                 draw_item(&mut canvas, &mut self.fonts, &self.page, &self.focus, self.scale, view, item, rect);
             }
         }
@@ -583,10 +828,9 @@ impl Browser {
             let color = if enabled { TEXT } else { FAINT };
             canvas.text(&mut self.fonts, (x, 27.0 * s), Face::Regular, size, color, icon);
         }
-        let rect = self.address_rect();
         let url = self.shown_url();
         let editor = if let Focus::Address(editor) = &self.focus { Some(editor) } else { None };
-        draw_field(canvas, &mut self.fonts, rect, bar, FONT_SIZE * s, &url, editor, s);
+        self.address_field().draw(canvas, &mut self.fonts, bar, &FIELD_COLORS, &url, editor);
     }
 
     /// Shows what is loading or where a link leads, in the bottom corner.
@@ -650,36 +894,18 @@ fn draw_item(
             };
             let size = match control {
                 Control::Checkbox | Control::Radio => rect.h,
-                Control::TextArea => 16.0 * scale,
                 _ => rect.h / 1.7,
             };
             match control {
                 Control::Hidden => {}
-                Control::Text | Control::Password => {
-                    let mut value = form::value(doc, item.node);
-                    let mut editor = editor.cloned();
-                    if control == Control::Password {
-                        value = "•".repeat(value.chars().count());
-                        if let Some(editor) = &mut editor {
-                            let before = editor.text[..editor.cursor].chars().count();
-                            (editor.text, editor.cursor) = (value.clone(), before * "•".len());
-                        }
+                Control::Text | Control::Password | Control::TextArea => {
+                    let value = form::value(doc, item.node);
+                    let field = control_field(control, rect, scale);
+                    field.draw(canvas, fonts, view, &FIELD_COLORS, &value, editor);
+                    if let (true, Some(hint)) = (value.is_empty(), doc.attr(item.node, "placeholder")) {
+                        let at = (rect.x + 6.0 * scale, baseline(rect, size));
+                        canvas.text(fonts, at, Face::Regular, size, FAINT, hint);
                     }
-                    let hint = doc.attr(item.node, "placeholder").unwrap_or_default();
-                    draw_field(canvas, fonts, rect, view, size, &value, editor.as_ref(), scale);
-                    if value.is_empty() {
-                        canvas.text(
-                            fonts,
-                            (rect.x + 6.0 * scale, baseline(rect, size)),
-                            Face::Regular,
-                            size,
-                            FAINT,
-                            hint,
-                        );
-                    }
-                }
-                Control::TextArea => {
-                    draw_text_area(canvas, fonts, rect, size, &form::value(doc, item.node), editor, scale);
                 }
                 Control::Checkbox | Control::Radio => {
                     canvas.fill(rect, WHITE);
@@ -709,73 +935,11 @@ fn baseline(rect: Rect, size: f32) -> f32 {
     rect.y + (rect.h - (ASCENT + DESCENT) * size) / 2.0 + ASCENT * size
 }
 
-fn draw_frame(canvas: &mut Canvas, rect: Rect, focused: bool, scale: f32) {
-    canvas.fill(rect, WHITE);
-    canvas.border(rect, scale.max(1.0).round(), if focused { FOCUS } else { FAINT });
-}
-
-/// Draws a one-line text field. While editing, the cursor stays in view.
-/// `clip` is restored afterwards.
-#[allow(clippy::too_many_arguments)]
-fn draw_field(
-    canvas: &mut Canvas,
-    fonts: &mut Fonts,
-    rect: Rect,
-    clip: Rect,
-    size: f32,
-    value: &str,
-    editor: Option<&Editor>,
-    scale: f32,
-) {
-    draw_frame(canvas, rect, editor.is_some(), scale);
-    let inner = rect.inset(6.0 * scale);
-    // Clipping only shrinks horizontally and must not leave the outer area.
-    let top = rect.y.max(clip.y);
-    let bottom = (rect.y + rect.h).min(clip.y + clip.h);
-    canvas.set_clip(Rect::new(inner.x, top, inner.w + 2.0 * scale, bottom - top));
-    let y = baseline(rect, size);
-    match editor {
-        None => _ = canvas.text(fonts, (inner.x, y), Face::Regular, size, TEXT, value),
-        Some(editor) => {
-            let cursor = fonts.width(Face::Regular, size, &editor.text[..editor.cursor]);
-            let x = inner.x - (cursor - inner.w).max(0.0);
-            let line = Rect::new(x, y - 0.95 * size, 0.0, 1.2 * size);
-            if editor.all_selected {
-                let width = fonts.width(Face::Regular, size, &editor.text);
-                canvas.fill(Rect { w: width, ..line }, SELECTION);
-            }
-            canvas.text(fonts, (x, y), Face::Regular, size, TEXT, &editor.text);
-            canvas.fill(Rect { x: x + cursor, w: scale.max(1.0).round(), ..line }, TEXT);
-        }
-    }
-    canvas.set_clip(clip);
-}
-
-/// Draws a multi-line field, without wrapping or scrolling.
-fn draw_text_area(
-    canvas: &mut Canvas,
-    fonts: &mut Fonts,
-    rect: Rect,
-    size: f32,
-    value: &str,
-    editor: Option<&Editor>,
-    scale: f32,
-) {
-    draw_frame(canvas, rect, editor.is_some(), scale);
-    let (x, mut y) = (rect.x + 6.0 * scale, rect.y + 0.2 * size + ASCENT * size);
-    let mut start = 0;
-    for line in value.split('\n') {
-        if y > rect.y + rect.h {
-            break;
-        }
-        canvas.text(fonts, (x, y), Face::Regular, size, TEXT, line);
-        if let Some(cursor) = editor.and_then(|e| e.cursor.checked_sub(start)).filter(|c| *c <= line.len()) {
-            let x = x + fonts.width(Face::Regular, size, &line[..cursor]);
-            canvas.fill(Rect::new(x, y - 0.95 * size, scale.max(1.0).round(), 1.2 * size), TEXT);
-        }
-        start += line.len() + 1;
-        y += 1.3 * size;
-    }
+/// Describes an editable control. `rect` is where it is in the window.
+fn control_field(control: Control, rect: Rect, scale: f32) -> Field {
+    let multiline = control == Control::TextArea;
+    let size = if multiline { 16.0 * scale } else { rect.h / 1.7 };
+    Field { rect, size, scale, multiline, password: control == Control::Password }
 }
 
 #[cfg(test)]
@@ -886,9 +1050,77 @@ mod tests {
         assert_eq!(t.respond("<input name=q autofocus>"), url);
         t.browser.key(Key::Back);
         t.click_on("id", "q");
+        t.browser.key(Key::End);
         t.browser.key(Key::Backspace);
         t.browser.key(Key::Enter);
         assert!(t.respond("").contains("search=rust+lan&"), "form state survives going back");
+    }
+
+    #[test]
+    fn copy_and_paste_in_fields() {
+        let mut t = Test::new();
+        t.browser.open("a.example");
+        t.respond("<input id=a><input id=p type=password><textarea id=t></textarea>");
+        t.click_on("id", "a");
+        t.browser.key(Key::Paste("one\r\ntwo".into()));
+        t.browser.key(Key::SelectAll);
+        t.browser.key(Key::Cut);
+        assert_eq!(t.browser.copied.take().as_deref(), Some("onetwo"));
+        t.browser.key(Key::Copy);
+        assert_eq!(t.browser.copied, None, "nothing is selected");
+        t.click_on("id", "t");
+        t.browser.key(Key::Paste("one\r\ntwo".into()));
+        assert!(t.browser.page.doc.values.values().any(|v| v == "one\ntwo"));
+        t.click_on("id", "p");
+        t.type_text("secret");
+        t.browser.key(Key::SelectAll);
+        t.browser.key(Key::Copy);
+        t.browser.key(Key::Cut);
+        assert_eq!(t.browser.copied, None);
+
+        t.browser.mouse_moved(200.0, 20.0);
+        t.browser.mouse_pressed();
+        t.browser.mouse_released();
+        t.browser.key(Key::Copy);
+        assert_eq!(t.browser.copied.take().as_deref(), Some("https://a.example/"));
+        t.browser.key(Key::Paste("b.example\n".into()));
+        t.browser.key(Key::Enter);
+        assert_eq!(t.respond(""), "https://b.example/");
+    }
+
+    #[test]
+    fn selecting_on_a_page() {
+        let mut t = Test::new();
+        t.browser.open("a.example");
+        let more = "<p>more".repeat(50);
+        t.respond(&format!("<p id=a>one two <a href=x>link</a></p><p id=b>last</p>{more}"));
+        // Dragging across a link selects it and does not follow it.
+        t.browser.mouse_moved(300.0, TOOLBAR + 30.0);
+        t.browser.mouse_pressed();
+        t.browser.mouse_moved(0.0, TOOLBAR + 30.0);
+        t.browser.mouse_released();
+        t.browser.key(Key::Copy);
+        assert_eq!(t.browser.copied.take().as_deref(), Some("one two link"));
+        // Dragging that starts on a link does not follow it either.
+        t.browser.mouse_moved(80.0, TOOLBAR + 30.0);
+        t.browser.mouse_pressed();
+        t.browser.mouse_moved(80.0, 400.0);
+        assert!(t.browser.page.scroll > 0.0, "scrolls at the edge");
+        t.browser.mouse_released();
+        assert_eq!(t.requests.borrow().len(), 1);
+        t.browser.draw(&mut vec![0; 400 * 300]);
+
+        t.browser.key(Key::Home);
+        t.browser.mouse_moved(15.0, TOOLBAR + 30.0);
+        for expected in ["one", "one two link"] {
+            t.browser.mouse_pressed();
+            t.browser.mouse_released();
+            t.browser.mouse_pressed();
+            t.browser.mouse_released();
+            t.browser.key(Key::Copy);
+            assert_eq!(t.browser.copied.take().as_deref(), Some(expected));
+            t.browser.last_press.as_mut().unwrap().count = 1;
+        }
     }
 
     #[test]
