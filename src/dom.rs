@@ -59,6 +59,8 @@ pub struct Document {
     /// Style sheets in document order. Loading the page takes them out.
     pub style_sources: Vec<StyleSource>,
     pub checked: HashMap<NodeId, bool>,
+    /// The element that the fragment of the URL refers to.
+    pub target: Option<NodeId>,
     generated: Option<Generated>,
 }
 
@@ -81,6 +83,7 @@ impl Default for Document {
             values: HashMap::new(),
             style_sources: Vec::new(),
             checked: HashMap::new(),
+            target: None,
             generated: None,
         };
         doc.add_node(Kind::Document);

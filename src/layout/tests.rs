@@ -329,8 +329,6 @@ fn page_background() {
 #[test]
 fn anchors_and_hits() {
     let (doc, layout) = layout("<p>a<p id=x>b<a name=y href=z>link</a>", "", 300.0);
-    assert_eq!(layout.anchor(&doc, "x").unwrap() as i32, 52);
-    assert_eq!(layout.anchor(&doc, "y").unwrap() as i32, 52);
     let link = layout.hit(30.0, 62.0).unwrap();
     assert!(doc.ancestors(link).any(|n| doc.tag(n) == "a"));
     assert_eq!(layout.hit(200.0, 62.0), None);
@@ -478,4 +476,40 @@ fn generated_text_is_not_copied() {
         crate::selection::Selection::all(&layout).unwrap().text(&layout, &doc)
     };
     assert_eq!((copy(css), copy("li{display:inline}")), ("a b\nc".into(), "a b\nc".into()));
+}
+
+/// Where the element with the id "x" starts.
+fn anchor(html: &str, css: &str) -> i32 {
+    let (doc, layout) = layout(html, &format!("{PLAIN}{css}"), 400.0);
+    let node = doc.descendants(ROOT).find(|n| doc.attr(*n, "id") == Some("x")).unwrap();
+    layout.anchor(node).map_or(-1, |y| y.round() as i32)
+}
+
+#[test]
+fn anchors_are_at_the_top_of_their_boxes() {
+    let page = |element: &str, style: &str| {
+        anchor(&format!("<div class=s></div>{element}"), &format!(".s{{height:50px}} #x{{{style}}}"))
+    };
+    // Margins are not part of it, also if they come from a child.
+    assert_eq!(page("<p id=x>a", "margin:30px 0"), 80);
+    assert_eq!(page("<p id=x>a", "margin:30px 0;padding:5px"), 80);
+    assert_eq!(page("<div id=x><p>a", "margin:10px"), 66);
+    assert_eq!(page("<p>a <b id=x>b", ""), 66);
+    assert_eq!(page("<p><b id=x></b>a", ""), 66);
+    assert_eq!(page("<p id=x>a", "margin:30px 0;display:flex"), 80);
+    assert_eq!(page("<div style=display:flex><p id=x>a", "margin:30px 0"), 80);
+    assert_eq!(page("a<p id=x>a", "margin:30px 0;float:left"), 100);
+    assert_eq!(page("<p id=x>a", "margin:30px 0;display:inline-block"), 80);
+    assert_eq!(page("<table><tr><td>a<tr id=x><td>b", "") / 10, 7);
+    // It moves along with positioned boxes and those around it.
+    let inside =
+        |style: &str| page("<div style=position:relative;height:200px><p id=x>a", &format!("margin:0;{style}"));
+    assert_eq!(inside("position:absolute;top:100px"), 150);
+    assert_eq!(inside("position:absolute;bottom:0"), 230);
+    assert_eq!(inside("position:absolute;top:100px;margin-top:7px"), 157);
+    assert_eq!(inside("position:relative;top:15px"), 65);
+    assert_eq!(inside("transform:translateY(-50%)"), 40);
+    assert_eq!(page("<div style=position:absolute;top:300px>a<br><i id=x>b", ""), 320);
+    assert_eq!(page("<input id=x>", ""), 50);
+    assert_eq!(page("<p id=x>a", "display:none"), -1);
 }

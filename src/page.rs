@@ -25,7 +25,8 @@ pub struct Page {
 impl Page {
     /// The style sheets still have to be loaded.
     pub fn from_html(url: Url, html: &str) -> Page {
-        let doc = parse(html);
+        let mut doc = parse(html);
+        doc.target = target(&doc, &url);
         let title = doc.find("title").map(|t| doc.text_content(t)).unwrap_or_default();
         let images = Images::new(base(&doc, &url));
         Page { url, title, doc, sheets: Vec::new(), images, styles: None, layout: None, scroll: 0.0 }
@@ -119,12 +120,38 @@ impl Page {
         self.doc.ancestors(node).filter(|n| self.doc.tag(*n) == "a").find_map(|n| self.doc.attr(n, "href"))
     }
 
+    /// Changes to a URL that differs only in the fragment, and returns the old
+    /// one. The page needs a new layout if it has no current one afterwards.
+    pub fn jump(&mut self, url: Url) -> Url {
+        let target = target(&self.doc, &url);
+        if std::mem::replace(&mut self.doc.target, target) != target
+            && self.sheets.iter().flat_map(|sheet| &sheet.rules.rules).any(|rule| rule.selector.uses_target())
+        {
+            self.drop_styles();
+        }
+        std::mem::replace(&mut self.url, url)
+    }
+
     /// Where the URL's fragment points to, if anywhere.
     pub fn fragment_position(&self) -> Option<f32> {
-        let fragment = percent_decode(self.url.fragment.as_deref()?);
-        let anchor = self.layout.as_ref()?.anchor(&self.doc, &fragment);
-        anchor.or((fragment.is_empty() || fragment == "top").then_some(0.0))
+        let fragment = self.url.fragment.as_deref()?;
+        match self.doc.target {
+            Some(target) => self.layout.as_ref()?.anchor(target),
+            None => (fragment.is_empty() || fragment.eq_ignore_ascii_case("top")).then_some(0.0),
+        }
     }
+}
+
+/// The element that the fragment of a URL refers to (WHATWG HTML section
+/// 7.4.6.4).
+fn target(doc: &Document, url: &Url) -> Option<NodeId> {
+    let fragment = url.fragment.as_deref().filter(|f| !f.is_empty())?;
+    let decoded = percent_decode(fragment);
+    let find = |name: &str| {
+        let with_id = doc.descendants(ROOT).find(|n| doc.attr(*n, "id") == Some(name));
+        with_id.or_else(|| doc.descendants(ROOT).find(|n| doc.tag(*n) == "a" && doc.attr(*n, "name") == Some(name)))
+    };
+    find(fragment).or_else(|| find(&decoded))
 }
 
 /// What addresses in a document are relative to.

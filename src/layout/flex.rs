@@ -215,7 +215,6 @@ impl<'a> Layouter<'a> {
             self.finish_flow(&mut flow);
             return flow.y - y;
         };
-        self.add_anchor(item.node, y);
         let y = y + style.margin[0].map_or(0.0, |m| m.of(container));
         self.place_box(item.node, style, (x, y), item.width, container)
     }

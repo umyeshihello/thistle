@@ -28,6 +28,8 @@ pub enum Part {
         of_type: bool,
     },
     Root,
+    /// The element that the fragment of the URL refers to.
+    Target,
     Empty,
     /// `:link` and `:any-link`.
     Link,
@@ -79,6 +81,17 @@ pub struct Selector {
     pub specificity: u32,
     /// Set if this is about a box inside of the element that matches.
     pub pseudo: Option<Pseudo>,
+}
+
+impl Selector {
+    /// Whether it depends on the fragment of the URL.
+    pub fn uses_target(&self) -> bool {
+        self.parts.iter().any(|part| match part {
+            Part::Target => true,
+            Part::Is(list) | Part::Not(list) => list.iter().any(Selector::uses_target),
+            _ => false,
+        })
+    }
 }
 
 /// Parses a comma-separated list. One invalid selector invalidates them all.
@@ -285,6 +298,7 @@ fn parse_pseudo(tokens: &mut Tokenizer, specificity: &mut [u32; 3], depth: usize
     specificity[1] += 1;
     Some(match name.as_str() {
         "root" => Part::Root,
+        "target" => Part::Target,
         "empty" => Part::Empty,
         "link" | "any-link" => Part::Link,
         "checked" => Part::Checked,
@@ -296,11 +310,11 @@ fn parse_pseudo(tokens: &mut Tokenizer, specificity: &mut [u32; 3], depth: usize
         "last-of-type" => nth(0, 1, true, true),
         "only-child" => Part::Not([only_of(false)].into()),
         "only-of-type" => Part::Not([only_of(true)].into()),
-        "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited" | "target" | "first-line"
-        | "first-letter" | "required" | "optional" | "valid" | "invalid" | "user-valid" | "user-invalid"
-        | "in-range" | "out-of-range" | "read-only" | "read-write" | "placeholder-shown" | "default"
-        | "indeterminate" | "autofill" | "fullscreen" | "modal" | "popover-open" | "open" | "defined" | "playing"
-        | "paused" | "scope" | "host" => Part::Never,
+        "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited" | "first-line" | "first-letter"
+        | "required" | "optional" | "valid" | "invalid" | "user-valid" | "user-invalid" | "in-range"
+        | "out-of-range" | "read-only" | "read-write" | "placeholder-shown" | "default" | "indeterminate"
+        | "autofill" | "fullscreen" | "modal" | "popover-open" | "open" | "defined" | "playing" | "paused"
+        | "scope" | "host" => Part::Never,
         _ if is_vendor => Part::Never,
         _ => return None,
     })
@@ -419,6 +433,7 @@ impl<'a> Matcher<'a> {
                 if *a == 0 { offset == 0 } else { offset % a == 0 && offset / a >= 0 }
             }
             Part::Root => doc.parent(node) == Some(crate::dom::ROOT),
+            Part::Target => doc.target == Some(node),
             Part::Empty => doc.children(node).next().is_none(),
             Part::Link => doc.tag(node) == "a" && doc.attr(node, "href").is_some(),
             Part::Checked => doc.tag(node) != "option" && crate::form::is_checked(doc, node),

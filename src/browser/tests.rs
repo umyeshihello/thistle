@@ -290,7 +290,11 @@ impl Test {
 
     fn top_of(&self, id: &str) -> f32 {
         let page = &self.browser.page;
-        page.current_layout().unwrap().anchor(&page.doc, id).unwrap() - page.scroll
+        page.current_layout()
+            .unwrap()
+            .anchor(page.doc.descendants(0).find(|n| page.doc.attr(*n, "id") == Some(id)).unwrap())
+            .unwrap()
+            - page.scroll
     }
 }
 
@@ -458,4 +462,45 @@ fn web_fonts_replace_others_once_they_are_there() {
     assert_eq!(t.work(), Vec::<String>::new());
     t.browser.resize(500, 300, 1.0);
     assert_eq!((width(&t), t.work().len()), (64.0, 0), "the font stays");
+}
+
+#[test]
+fn target_styles_follow_the_fragment() {
+    let mut t = Test::new();
+    t.browser.open("http://a/1#%C3%A9");
+    let css = "b:target{color:#111} p:not(:target) i{color:#222} #hidden{display:none} #hidden:target{display:block}";
+    let links = "<a href=#x>1</a> <a href=#hidden>2</a> <a href=#nowhere>3</a><b id=\u{e9}>b</b><p id=x><i>i</i>";
+    let long = "<br>".repeat(100);
+    let (id, request) = t.requests.borrow().last().unwrap().clone();
+    let mut page = Page::from_html(request.url, &format!("{links}{long}<p id=hidden>hidden{long}"));
+    page.sheets = vec![crate::style::Sheet { rules: crate::css::Stylesheet::parse(css).into(), media: Vec::new() }];
+    t.browser.loaded(id, page);
+    let look = |t: &Test| {
+        let layout = t.browser.page.current_layout().unwrap();
+        let has = |wanted: u32| {
+            layout
+                .items
+                .iter()
+                .any(|i| matches!(i.kind, crate::layout::ItemKind::Text { color, .. } if color == wanted))
+        };
+        (has(0x111111), has(0x222222))
+    };
+    assert_eq!(look(&t), (true, true));
+    t.browser.key(Key::Home);
+    t.click_on("href", "#x");
+    assert_eq!(look(&t), (false, false));
+    t.browser.key(Key::Home);
+    // Only there once it is the target.
+    t.click_on("href", "#hidden");
+    assert_eq!(look(&t), (false, true));
+    let scroll = t.browser.page.scroll;
+    assert!(scroll > 1000.0);
+    t.browser.key(Key::Back);
+    assert_eq!((look(&t), t.browser.page.scroll), ((false, false), 0.0));
+    t.browser.key(Key::Forward);
+    assert_eq!((look(&t), t.browser.page.scroll), ((false, true), scroll));
+    t.browser.key(Key::Home);
+    t.click_on("href", "#nowhere");
+    assert_eq!((look(&t), t.browser.page.scroll), ((false, true), 0.0));
+    assert_eq!(t.requests.borrow().len(), 1);
 }

@@ -264,6 +264,7 @@ fn random_css(random: &mut Random) -> String {
             "::before",
             "::after",
             " > :after",
+            ":target",
         ]);
         css += "{";
         for _ in 0..random.below(6) {

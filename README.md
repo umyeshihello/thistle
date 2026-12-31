@@ -97,7 +97,7 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weez
 - **Syntax**: error recovery as in CSS Syntax Level 3, so broken rules are
   skipped without affecting others. `@media`, `@import`, `@supports`, `var()`, `calc()`.
 - **Selectors**: types, classes, ids, attributes, all combinators, `:is()`,
-  `:not()`, `:where()`, `:nth-child()` and similar.
+  `:not()`, `:where()`, `:nth-child()`, `:target` and similar.
 - **Properties**: colours, fonts, text, backgrounds, borders, box sizes, lists,
   `display` (block, inline, flex, table), `float`, `position`, `overflow`,
   `visibility`, `opacity: 0`, and `translate`.

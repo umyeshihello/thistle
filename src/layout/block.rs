@@ -77,6 +77,7 @@ impl Layouter<'_> {
     fn block_in_flow(&mut self, flow: &mut Flow, id: NodeId, style: &Style, x: f32, width: f32) {
         let container = flow.width;
         let outside = self.mark();
+        self.add_anchor(id, 0.0);
         let start = self.begin_box(id, style);
         let (above, below) = (style.frame(0, container), style.frame(2, container));
         let is_fixed = |height: Option<Length>| height.and_then(Length::fixed).is_some_and(|h| h > 0.0);
@@ -109,6 +110,9 @@ impl Layouter<'_> {
         flow.tops.truncate(index);
         let height = style.outer_height(flow.y - top - above, container);
         flow.y = top + height;
+        if let Some((_, y)) = self.out.anchors.get_mut(outside.anchors).filter(|(node, _)| *node == id) {
+            *y = top;
+        }
         self.end_box(start, id, style, Rect::new(x, top, width, height));
         if is_container {
             self.leave_container(height - style.border(0) - style.border(2));
@@ -127,6 +131,8 @@ impl Layouter<'_> {
         width: f32,
         container: f32,
     ) -> f32 {
+        let outside = self.mark();
+        self.add_anchor(id, y);
         if form::control(self.doc, id).is_some() {
             let mut flow = Flow::new(x, y, width);
             self.contents(&mut flow, id);
@@ -136,7 +142,6 @@ impl Layouter<'_> {
         if let Some(image) = self.image(id) {
             return self.place_image(id, style, image, (x, y), width, container);
         }
-        let outside = self.mark();
         let start = self.begin_box(id, style);
         let from = self.mark();
         let top = y + style.frame(0, container);

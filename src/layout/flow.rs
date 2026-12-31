@@ -265,7 +265,6 @@ impl Layouter<'_> {
         if style.display == Display::None {
             return;
         }
-        self.add_anchor(id, flow.next_y());
         if style.is_out_of_flow() {
             self.absolute(flow, id, style);
         } else if let Some(side) = style.float {
@@ -287,6 +286,8 @@ impl Layouter<'_> {
         }
     }
 
+    /// Remembers where an element starts, without its margin. Boxes do this
+    /// when they are placed, so that they take it along when they are moved.
     pub(super) fn add_anchor(&mut self, id: NodeId, y: f32) {
         if self.doc.attr(id, "id").is_some() || self.doc.attr(id, "name").is_some() {
             self.out.anchors.push((id, y));
@@ -301,6 +302,7 @@ impl Layouter<'_> {
         if self.replaced(flow, id) {
             return;
         }
+        self.add_anchor(id, flow.next_y());
         let side = |i: usize| style.margin[i].map_or(0.0, |m| m.of(flow.width)) + style.frame(i, flow.width);
         let (before, after) = if style.rtl { (side(1), side(3)) } else { (side(3), side(1)) };
         let background = flow.background;
@@ -322,7 +324,11 @@ impl Layouter<'_> {
     /// Returns whether this is one.
     fn replaced(&mut self, flow: &mut Flow, id: NodeId) -> bool {
         let style = self.styles.get(id);
-        if let Some(control) = form::control(self.doc, id) {
+        let control = form::control(self.doc, id);
+        if control.is_some() || matches!(self.doc.tag(id), "br" | "wbr" | "img") {
+            self.add_anchor(id, flow.next_y());
+        }
+        if let Some(control) = control {
             self.control(flow, id, control, style);
             return true;
         }

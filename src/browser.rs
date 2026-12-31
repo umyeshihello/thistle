@@ -248,8 +248,9 @@ impl Browser {
         let url = request.url.clone();
         let is_jump = url.fragment.is_some() && request.body.is_none() && url.same_document(&self.page.url);
         if navigation == Navigation::New && is_jump {
-            let previous = std::mem::replace(&mut self.page.url, url);
-            self.remember(Entry::Position(previous, self.page.scroll));
+            let scroll = self.page.scroll;
+            let previous = self.jump(url);
+            self.remember(Entry::Position(previous, scroll));
             self.loading = None;
             self.scroll_to_fragment();
             return;
@@ -257,6 +258,15 @@ impl Browser {
         self.last_id += 1;
         self.loading = Some(Loading { id: self.last_id, url, navigation });
         (self.start)(self.last_id, Cancel::default(), Task::Page(request));
+    }
+
+    /// Goes to another fragment of the page, without scrolling.
+    fn jump(&mut self, url: Url) -> Url {
+        let old = self.page.jump(url);
+        if self.page.current_layout().is_none() {
+            self.relayout();
+        }
+        old
     }
 
     /// Takes in the result of a task.
@@ -329,27 +339,27 @@ impl Browser {
     }
 
     fn go(&mut self, forward: bool) {
-        let (from, to) = match forward {
-            true => (&mut self.forward, &mut self.back),
-            false => (&mut self.back, &mut self.forward),
-        };
+        let from = if forward { &mut self.forward } else { &mut self.back };
         let Some(entry) = from.pop() else { return };
         self.loading = None;
         self.focus = Focus::Page;
-        match entry {
+        let left = match entry {
             Entry::Position(url, scroll) => {
-                let old_url = std::mem::replace(&mut self.page.url, url);
-                to.push(Entry::Position(old_url, self.page.scroll));
+                let old_scroll = self.page.scroll;
+                let old_url = self.jump(url);
                 self.page.scroll = scroll;
                 self.scroll_by(0.0);
+                Entry::Position(old_url, old_scroll)
             }
             Entry::Page(page) => {
                 let mut old = std::mem::replace(&mut self.page, page);
                 old.sleep();
-                to.push(Entry::Page(old));
                 self.page_changed();
+                Entry::Page(old)
             }
-        }
+        };
+        let to = if forward { &mut self.back } else { &mut self.forward };
+        to.push(left);
     }
 
     fn reload(&mut self) {

@@ -120,9 +120,9 @@ impl Layout {
         layouter.finish(flow.y)
     }
 
-    pub fn anchor(&self, doc: &Document, name: &str) -> Option<f32> {
-        let matches = |n: NodeId| doc.attr(n, "id") == Some(name) || doc.attr(n, "name") == Some(name);
-        self.anchors.iter().find(|(n, _)| matches(*n)).map(|(_, y)| *y)
+    /// The top of an element that has an id or a name, if it is shown.
+    pub fn anchor(&self, node: NodeId) -> Option<f32> {
+        self.anchors.iter().find(|(n, _)| *n == node).map(|(_, y)| *y)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
