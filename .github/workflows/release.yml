@@ -70,11 +70,20 @@ jobs:
             if ($process.MainWindowTitle -notmatch "Thistle") { throw "no window" }
             $process.Kill()
           }
-      - run: Rename-Item thistle.exe thistle-windows-x86_64.exe
+      - name: Package
+        run: |
+          $ErrorActionPreference = "Stop"
+          Rename-Item thistle.exe thistle-windows-x86_64-upx.exe
+          # Not compressed by UPX, so that Windows only loads the parts in use.
+          Compress-Archive target/release/thistle.exe, README.md, LICENSE thistle-windows-x86_64.zip -CompressionLevel Optimal
+          Expand-Archive thistle-windows-x86_64.zip check
+          $hashes = "target/release/thistle.exe", "check/thistle.exe" | ForEach-Object { (Get-FileHash $_).Hash }
+          if ($hashes[0] -ne $hashes[1]) { throw "the zip file is damaged" }
+          Get-ChildItem check, thistle-windows-* | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: thistle-windows-x86_64.exe
+          path: thistle-windows-x86_64*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -99,6 +108,10 @@ jobs:
           path: files
       - run: |
           (cd files && sha256sum thistle-* > SHA256SUMS && cat SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Thistle $GITHUB_REF_NAME" --generate-notes
+          cat > notes.md <<'END'
+          - **Windows**: `thistle-windows-x86_64.zip` has the normal program and is the better choice, as it uses less memory. `thistle-windows-x86_64-upx.exe` is a single, smaller file, but has to unpack itself into memory.
+          - **Linux**: `thistle-linux-x86_64.tar.gz`
+          END
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Thistle $GITHUB_REF_NAME" --generate-notes --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}

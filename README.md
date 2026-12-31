@@ -9,7 +9,7 @@ WebView, Chromium or WebKit. It runs on Linux and Windows.
 
 It loads Wikipedia, and you can follow links, search and go back and forward.
 It understands basic CSS, including external style sheets, and shows SVG, PNG,
-JPEG, WebP and AVIF images. There is no JavaScript yet.
+JPEG, GIF, WebP and AVIF images, animated or not. There is no JavaScript yet.
 
 Download it from the [releases](https://github.com/umyeshihello/thistle/releases),
 or build it yourself:
@@ -54,7 +54,7 @@ for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
 
 Libraries are used only for TLS (`rustls`), opening a window (`winit`,
 `softbuffer`), the clipboard (`arboard`), reading font files (`ab_glyph`, `memmap2`)
-and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`,
+and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weezl`,
 `re_rav1d`, `resvg`).
 
 `cargo run --release --example bench <url>` times each stage for a page, and
@@ -67,10 +67,17 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`,
 - They are decoded on up to 8 threads, directly to the size they are shown at.
   Large JPEGs are decoded at a fraction of their size to begin with.
 - Only images in or near the visible part of the page stay in memory as pixels.
-- **Supported**: `<img>`, `srcset`, `<picture>`, `loading=lazy`, `data:` URLs,
-  inline `<svg>` with `<use>`, `background-image`, `mask-image`, `object-fit`.
-- **Not supported yet**: GIF, animations (the first image is shown), colour
-  profiles, HDR, AVIF images made of a grid, and more than one background image.
+- Of an animation, only the file, the current frame and the next one are in
+  memory, plus one picture in full size that frames are put together on. Each
+  frame is decoded on another thread, and only its part of the window is drawn.
+- Animations pause where they are when they are not visible.
+- If a page has more than 16 MB of image files, those far away are dropped and
+  loaded again when needed.
+- **Supported**: animated GIF, PNG, WebP and AVIF, `<img>`, `srcset`, `<picture>`,
+  `loading=lazy`, `data:` URLs, inline `<svg>` with `<use>`, `background-image`,
+  `mask-image`, `object-fit`.
+- **Not supported yet**: colour profiles, HDR, AVIF images made of a grid, and more
+  than one background image.
 
 ## CSS support
 
@@ -81,7 +88,7 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`,
 - **Properties**: colours, fonts, text, backgrounds, borders, box sizes, lists,
   `display` (block, inline, flex, table), `float`, `position`, `overflow`,
   `visibility`, `opacity: 0`, and `translate`.
-- **Not supported yet**: grid, `::before` and `::after`, `:hover`, animations,
+- **Not supported yet**: grid, `::before` and `::after`, `:hover`, CSS animations,
   gradients, `z-index`, rounded corners, shadows, sticky and fixed
   positioning (fixed elements scroll with the page), cascade layer order.
 

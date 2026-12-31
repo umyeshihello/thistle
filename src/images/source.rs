@@ -5,7 +5,8 @@ use crate::css::MediaList;
 use crate::dom::{Document, NodeId};
 use crate::style::{Window, length};
 
-const SUPPORTED: [&str; 6] = ["image/avif", "image/webp", "image/png", "image/apng", "image/jpeg", "image/svg+xml"];
+const SUPPORTED: [&str; 7] =
+    ["image/gif", "image/avif", "image/webp", "image/png", "image/apng", "image/jpeg", "image/svg+xml"];
 
 /// The address of the best version for an `<img>` element.
 pub fn choose(doc: &Document, id: NodeId, window: Window) -> Option<String> {

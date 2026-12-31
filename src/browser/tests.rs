@@ -253,12 +253,19 @@ impl Test {
                 Task::Image(image, request) => {
                     log.push(format!("load {}", request.url.path));
                     let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='100'/>";
+                    let gif = include_bytes!("../../tests/animations/steps.gif");
+                    let file = if request.url.path.contains("gif") { &gif[..] } else { svg };
                     let is_there = !request.url.path.contains("missing");
-                    Event::Image(image, is_there.then(|| Image::new(svg[..].into()).unwrap()))
+                    Event::Image(image, is_there.then(|| Image::new(file.into()).unwrap()))
                 }
                 Task::Decode(image, file, size) => {
                     log.push(format!("decode {}x{}", size.0, size.1));
                     Event::Bitmap(image, size, file.decode(size))
+                }
+                Task::Frame(mut job) => {
+                    log.push("frame".into());
+                    let frame = job.run();
+                    Event::Frame(job, frame)
                 }
                 Task::Page(_) => unreachable!(),
             };
@@ -351,4 +358,70 @@ fn selections_survive_images() {
     t.wait();
     t.browser.key(Key::Copy);
     assert_eq!(t.browser.copied.as_deref(), Some("some text"));
+}
+
+#[test]
+fn animations_play_while_they_are_visible() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    t.respond("<p>text <img src=gif width=20 height=10> text<img src=gif2 width=20 height=10 style='position:absolute;top:400px'><div style=height:5000px>");
+    assert_eq!(t.work(), ["load /gif", "load /gif2"]);
+    assert_eq!(t.work(), ["frame", "decode 20x10"], "one is only near the window");
+    assert_eq!(t.work(), ["frame"], "the next one is decoded ahead");
+    assert_eq!(t.work(), Vec::<String>::new());
+    let mut pixels = vec![0; 400 * 300];
+    t.browser.draw(&mut pixels);
+    assert!(!t.browser.is_damaged());
+    let before = pixels.clone();
+
+    let due = t.browser.wake_at().unwrap();
+    t.browser.tick();
+    assert!(!t.browser.is_damaged(), "too early");
+    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    t.browser.tick();
+    let damage = t.browser.take_damage().unwrap();
+    assert!(damage.len() == 1 && damage[0].w <= 21.0 && damage[0].h <= 11.0, "{damage:?}");
+    t.browser.draw_part(&mut pixels, damage[0]);
+    let mut all = vec![0; 400 * 300];
+    t.browser.draw(&mut all);
+    assert!(pixels == all && pixels != before, "drawing a part or everything has the same result");
+
+    assert_eq!(t.work(), ["frame"]);
+    assert!(t.browser.wake_at().is_some());
+    t.browser.set_hidden(true);
+    assert!(t.browser.wake_at().is_none(), "nothing happens in hidden windows");
+    t.browser.set_hidden(false);
+    t.browser.scroll_by(200.0);
+    assert_eq!(t.work(), ["frame"], "of the other one, which is visible now");
+    t.browser.scroll_by(1e9);
+    assert!(t.browser.wake_at().is_none());
+    assert!(t.browser.page.images.bitmap(0).is_none());
+}
+
+/// Whatever part is drawn, the result is what is there in a complete drawing.
+#[test]
+fn parts_match_the_whole() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    t.respond(
+        "<style>p{background:rgba(200,0,0,.3);border:3px solid rgba(0,9,200,.5);font-size:23px}</style><p>Some <a href=x>long</a>
+         text with <input value=field> and <input type=checkbox checked> <img src=svg> and more of it<p>and more<hr><button>B</button>",
+    );
+    t.work();
+    t.work();
+    t.browser.key(Key::SelectAll);
+    let mut whole = vec![0; 400 * 300];
+    t.browser.draw(&mut whole);
+    for i in 0..60 {
+        let (x, y) = ((i * 53 % 390) as f32, (i * 37 % 290) as f32);
+        let mut pixels = vec![0x123456; 400 * 300];
+        t.browser.draw_part(&mut pixels, Rect::new(x, y, 1.0 + (i * 7 % 90) as f32, 1.0 + (i * 11 % 60) as f32));
+        for (at, pixel) in pixels.iter().enumerate() {
+            let is_inside = at % 400 >= x as usize
+                && at % 400 < x as usize + 1 + i * 7 % 90
+                && at / 400 >= y as usize
+                && at / 400 < y as usize + 1 + i * 11 % 60;
+            assert_eq!(*pixel, if is_inside { whole[at] } else { 0x123456 }, "part {i}, {} {}", at % 400, at / 400);
+        }
+    }
 }

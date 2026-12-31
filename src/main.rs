@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 use thistle::browser::{Browser, Key, Pointer};
+use thistle::canvas::Rect;
 use thistle::loader::{Event, Loader};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -26,6 +27,11 @@ struct App {
     modifiers: ModifiersState,
     window: Option<(Rc<Window>, Surface)>,
     title: String,
+    /// Whether the next drawing was asked for by this program. If not, the
+    /// system has lost what was in the window.
+    has_requested: bool,
+    /// The parts that were drawn last. `None` if it was everything.
+    last_damage: Option<Vec<Rect>>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -40,8 +46,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(url) = std::env::args().nth(1) {
         browser.open(&url);
     }
-    let mut app =
-        App { browser, clipboard: None, modifiers: ModifiersState::empty(), window: None, title: String::new() };
+    let mut app = App {
+        browser,
+        clipboard: None,
+        modifiers: ModifiersState::empty(),
+        window: None,
+        title: String::new(),
+        has_requested: false,
+        last_damage: None,
+    };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -60,7 +73,8 @@ impl App {
             Pointer::Hand => CursorIcon::Pointer,
             Pointer::Text => CursorIcon::Text,
         });
-        if self.browser.needs_redraw {
+        if self.browser.is_damaged() {
+            self.has_requested = true;
             window.request_redraw();
         }
     }
@@ -74,9 +88,28 @@ impl App {
         self.browser.resize(size.width as usize, size.height as usize, window.scale_factor() as f32);
         surface.resize(width, height)?;
         let mut buffer = surface.buffer_mut()?;
-        self.browser.draw(&mut buffer);
+        let has_requested = std::mem::take(&mut self.has_requested);
+        let damage = self.browser.take_damage().filter(|d| has_requested && !d.is_empty());
+        let last = std::mem::replace(&mut self.last_damage, damage.clone());
+        // What this buffer is missing depends on when it was last shown.
+        let parts = match (buffer.age(), &damage) {
+            (1, Some(damage)) => Some(damage.clone()),
+            (2, Some(damage)) => last.map(|last| [&last[..], damage].concat()),
+            _ => None,
+        };
+        match parts {
+            Some(parts) => parts.into_iter().for_each(|part| self.browser.draw_part(&mut buffer, part)),
+            None => self.browser.draw(&mut buffer),
+        }
         window.pre_present_notify();
-        buffer.present()
+        let size = |n: f32| NonZeroU32::new(n as u32);
+        let to_present = damage.unwrap_or_default().into_iter().filter_map(|Rect { x, y, w, h }| {
+            Some(softbuffer::Rect { x: x as u32, y: y as u32, width: size(w)?, height: size(h)? })
+        });
+        match to_present.collect::<Vec<_>>() {
+            damage if damage.is_empty() => buffer.present(),
+            damage => buffer.present_with_damage(&damage),
+        }
     }
 
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
@@ -186,7 +219,15 @@ impl ApplicationHandler<Done> for App {
                 }
                 return;
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.browser.needs_redraw = true,
+            WindowEvent::Resized(size) => {
+                self.browser.set_hidden(size.width == 0 || size.height == 0); // Minimised on Windows.
+                self.browser.needs_redraw = true;
+            }
+            WindowEvent::Occluded(is_hidden) => {
+                self.browser.set_hidden(is_hidden);
+                self.browser.needs_redraw |= !is_hidden;
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.browser.needs_redraw = true,
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 self.browser.shift = self.modifiers.shift_key();

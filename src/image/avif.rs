@@ -2,11 +2,16 @@
 //! 23008-12, and the AVIF specification of the AOM). Images made of a grid of
 //! smaller ones are not supported.
 
+mod movie;
+
 use super::Bitmap;
+use super::animation::{Frame, Frames};
 use super::scale::Scaler;
 use super::turn::Turn;
+use movie::{Movie, Sample, Track};
 use re_rav1d::dav1d::{Decoder, Error, Picture, PixelLayout, PlanarImageComponent as Component, Settings, pixel};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Decoding a single image only gets faster with threads if it is large.
 const PIXELS_PER_THREAD: u32 = 500_000;
@@ -65,6 +70,12 @@ enum Property {
     /// An image that is the alpha channel of another.
     Alpha,
     Other,
+}
+
+impl Property {
+    fn color(&self) -> Option<(u8, bool)> {
+        if let Property::Color(matrix, is_full) = self { Some((*matrix, *is_full)) } else { None }
+    }
 }
 
 struct Container<'a> {
@@ -247,30 +258,35 @@ fn property(file: &[u8], kind: [u8; 4], range: Range<usize>) -> Property {
     }
 }
 
-pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+/// The size, and what there is to know about the frames if it is an animation.
+pub fn info(bytes: &[u8]) -> Option<((u32, u32), Option<Frames>)> {
+    if let Some(movie) = Movie::parse(bytes) {
+        return Some((movie.color.size, Some(Frames { are_many: true, plays: movie.plays })));
+    }
     let container = Container::parse(bytes)?;
-    Some(container.turn().size(container.size()?))
+    Some((container.turn().size(container.size()?), None))
 }
 
 pub fn decode(bytes: &[u8], to: (u32, u32)) -> Option<Bitmap> {
     let container = Container::parse(bytes)?;
     let size = container.size()?;
     let turn = container.turn();
-    let picture = decode_av1(container.data(container.primary)?, size)?;
-    let alpha = container.alpha_item().and_then(|item| decode_av1(container.data(item)?, size));
-    let color = container.properties(container.primary).find_map(|p| match p {
-        Property::Color(matrix, full) => Some((*matrix, *full)),
-        _ => None,
-    });
+    let decode = |item: usize| Av1::new(size)?.next(container.data(item)?);
+    let picture = decode(container.primary)?;
+    let alpha = container.alpha_item().and_then(decode);
+    let color = container.properties(container.primary).find_map(Property::color);
+    let scaler = Scaler::new(size, turn.size(to));
+    render(&picture, alpha.as_ref(), color, scaler).map(|b| turn.apply(b))
+}
 
-    let mut scaler = Scaler::new(size, turn.size(to));
-    let mut colors = Rows::new(&picture, color);
-    let width = size.0 as usize;
+fn render(picture: &Picture, alpha: Option<&Picture>, color: Option<(u8, bool)>, mut scaler: Scaler) -> Option<Bitmap> {
+    let (width, height) = (picture.width() as usize, picture.height() as usize);
+    let mut colors = Rows::new(picture, color);
     let mut rgb = vec![0; width * 3];
-    if let Some(alpha) = &alpha {
+    if let Some(alpha) = alpha {
         let mut alphas = Rows::new(alpha, None);
         let (mut grey, mut rgba) = (vec![0; width * 3], vec![0; width * 4]);
-        for y in 0..size.1 as usize {
+        for y in 0..height {
             colors.read(y, &mut rgb);
             alphas.read(y, &mut grey);
             let (colors, alphas) = (rgb.as_chunks::<3>().0, grey.as_chunks::<3>().0);
@@ -280,27 +296,86 @@ pub fn decode(bytes: &[u8], to: (u32, u32)) -> Option<Bitmap> {
             scaler.push::<4>(&rgba);
         }
     } else {
-        for y in 0..size.1 as usize {
+        for y in 0..height {
             colors.read(y, &mut rgb);
             scaler.push::<3>(&rgb);
         }
     }
-    scaler.finish().map(|b| turn.apply(b))
+    scaler.finish()
 }
 
-fn decode_av1(data: Vec<u8>, (width, height): (u32, u32)) -> Option<Picture> {
-    let mut settings = Settings::new();
-    settings.set_n_threads((width * height / PIXELS_PER_THREAD).clamp(1, MAX_THREADS));
-    settings.set_max_frame_delay(1);
-    settings.set_frame_size_limit(super::MAX_PIXELS as u32);
-    settings.set_all_layers(false);
-    let mut decoder = Decoder::with_settings(&settings).ok()?;
-    let mut sent = decoder.send_data(data, None, None, None);
-    loop {
-        match decoder.get_picture() {
-            Ok(picture) => return Some(picture).filter(|p| (p.width(), p.height()) == (width, height)),
-            Err(Error::Again) if matches!(sent, Err(Error::Again)) => sent = decoder.send_pending_data(),
-            Err(_) => return None,
+/// Decodes pictures that can depend on earlier ones.
+struct Av1 {
+    decoder: Decoder,
+    size: (u32, u32),
+}
+
+impl Av1 {
+    fn new((width, height): (u32, u32)) -> Option<Av1> {
+        let mut settings = Settings::new();
+        let threads = (u64::from(width) * u64::from(height) / u64::from(PIXELS_PER_THREAD)) as u32;
+        settings.set_n_threads(threads.clamp(1, MAX_THREADS));
+        settings.set_max_frame_delay(1);
+        settings.set_frame_size_limit(super::MAX_PIXELS as u32);
+        settings.set_all_layers(false);
+        Some(Av1 { decoder: Decoder::with_settings(&settings).ok()?, size: (width, height) })
+    }
+
+    /// `None` if the data is damaged or does not have the right size.
+    fn next(&mut self, data: Vec<u8>) -> Option<Picture> {
+        let mut sent = self.decoder.send_data(data, None, None, None);
+        let mut last = None;
+        loop {
+            match self.decoder.get_picture() {
+                Ok(picture) => last = Some(picture),
+                Err(Error::Again) if matches!(sent, Err(Error::Again)) => sent = self.decoder.send_pending_data(),
+                Err(Error::Again) => break,
+                Err(_) => return None,
+            }
+        }
+        last.filter(|p| (p.width(), p.height()) == self.size)
+    }
+}
+
+/// An animation that is being decoded.
+pub struct Sequence {
+    file: Arc<[u8]>,
+    color: Track,
+    alpha: Option<Track>,
+    decoder: Av1,
+    alpha_decoder: Option<Av1>,
+    /// The number of the next frame.
+    next: usize,
+}
+
+impl Sequence {
+    pub fn open(file: Arc<[u8]>) -> Option<Sequence> {
+        let Movie { color, alpha, .. } = Movie::parse(&file)?;
+        let decoder = Av1::new(color.size)?;
+        let alpha_decoder = if alpha.is_some() { Some(Av1::new(color.size)?) } else { None };
+        Some(Sequence { file, color, alpha, decoder, alpha_decoder, next: 0 })
+    }
+
+    /// Hands the memory back if there are no more frames.
+    pub fn next(&mut self, size: (u32, u32), pixels: Vec<u32>) -> Result<Frame, Vec<u32>> {
+        let Some(sample) = self.color.samples.get(self.next) else { return Err(pixels) };
+        let data = |sample: &Sample| self.file[sample.range.clone()].to_vec();
+        let picture = self.decoder.next(data(sample));
+        let alpha = self.alpha.as_ref().and_then(|track| track.samples.get(self.next)).map(data);
+        let alpha = alpha.zip(self.alpha_decoder.as_mut()).and_then(|(data, decoder)| decoder.next(data));
+        self.next += 1;
+        let picture = picture.ok_or_else(Vec::new)?;
+        let scaler = Scaler::reusing(self.color.size, size, pixels);
+        let bitmap = render(&picture, alpha.as_ref(), self.color.color, scaler).ok_or_else(Vec::new)?;
+        Ok(Frame { bitmap, delay: sample.duration })
+    }
+
+    /// The first frame never depends on others.
+    pub fn rewind(&mut self) {
+        self.next = 0;
+        self.decoder.decoder.flush();
+        if let Some(alpha) = &mut self.alpha_decoder {
+            alpha.decoder.flush();
         }
     }
 }

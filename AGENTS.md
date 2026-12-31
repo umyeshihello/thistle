@@ -66,6 +66,8 @@ slower.
   so a full-size copy never exists.
 - Drop what can be made again. Pages in the history keep no layout, styles or
   pixels, and images far from the visible part keep only their file.
+- Never keep all frames of an animation. Decode the next one while the current
+  one is shown, and reuse its memory.
 - Every cache needs a limit, and so does everything a page can make grow.
 
 ### Speed
@@ -112,7 +114,8 @@ takes its `Key` type from `browser`. Do not add others.
 - **A kind of layout**: its own file in `layout/`, plus its widths in
   `layout/measure.rs`.
 - **An image format**: its own file in `image/`, recognized in `image/mod.rs`,
-  with samples in `tests/images`.
+  with samples in `tests/images`. If it can be animated, it also has a `Painter`
+  for `image/animation.rs`, with samples in `tests/animations`.
 - **A kind of background work**: a `Task` and an `Event` in `loader.rs`.
 
 ### Files
@@ -175,5 +178,6 @@ and lint yourself.
 - Update the README when something becomes supported, or its limits change.
 - One subject per commit, with a message like "Add text selection".
 - To release, raise the version in `Cargo.toml` and push a tag like `v0.1.0`. The
-  release workflow builds everything, and compresses the Windows program with UPX.
+  release workflow builds everything, and offers the Windows program both
+  as it is and compressed with UPX.
 - Report honestly what was tested, what was not, and what is left out.

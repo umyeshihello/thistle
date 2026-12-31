@@ -157,6 +157,10 @@ pub struct Browser {
     /// Text for the caller to put on the clipboard.
     pub copied: Option<String>,
     pub needs_redraw: bool,
+    /// Parts of the window that have changed, if not everything has.
+    damage: Vec<Rect>,
+    /// Nothing moves while the window cannot be seen.
+    is_hidden: bool,
 }
 
 impl Browser {
@@ -186,6 +190,8 @@ impl Browser {
             shift: false,
             copied: None,
             needs_redraw: true,
+            damage: Vec::new(),
+            is_hidden: false,
         }
     }
 
@@ -269,6 +275,12 @@ impl Browser {
             Event::Bitmap(image, size, bitmap) => {
                 self.needs_redraw = true;
                 self.page.images.decoded(image, size, bitmap)
+            }
+            Event::Frame(job, frame) => {
+                let now = Instant::now();
+                let needs_layout = self.page.images.frame_decoded(*job, frame, now);
+                self.animate(now);
+                needs_layout
             }
         };
         if needs_layout {

@@ -5,8 +5,8 @@ mod cache;
 use crate::css::{MediaList, Stylesheet};
 use crate::dom::Document;
 use crate::html::decode_bytes;
-use crate::image::{Bitmap, Image};
-use crate::images::ImageId;
+use crate::image::{Bitmap, Frame, Image};
+use crate::images::{FrameJob, ImageId};
 use crate::net::{Cancel, Client, Kind, Request, Response};
 use crate::page::Page;
 use crate::pool::Pool;
@@ -34,6 +34,7 @@ pub enum Task {
     Image(ImageId, Request),
     /// Decodes an image to a size.
     Decode(ImageId, Image, (u32, u32)),
+    Frame(Box<FrameJob>),
 }
 
 /// The result of a task. For images, `None` means that they are not usable.
@@ -41,6 +42,8 @@ pub enum Event {
     Page(Box<Page>),
     Image(ImageId, Option<Image>),
     Bitmap(ImageId, (u32, u32), Option<Bitmap>),
+    /// `None` after the last frame.
+    Frame(Box<FrameJob>, Option<Frame>),
 }
 
 /// Can be shared between threads.
@@ -88,6 +91,12 @@ impl Loader {
             Task::Decode(id, image, size) => self.pool.run(move || {
                 if !cancel.is_cancelled() {
                     done(Event::Bitmap(id, size, image.decode(size)));
+                }
+            }),
+            Task::Frame(mut job) => self.pool.run(move || {
+                if !cancel.is_cancelled() {
+                    let frame = job.run();
+                    done(Event::Frame(job, frame));
                 }
             }),
         }
@@ -257,7 +266,9 @@ mod tests {
             for stream in listener.incoming() {
                 let mut stream = BufReader::new(stream.unwrap());
                 let mut lines = stream.by_ref().lines().map(Result::unwrap).take_while(|l| !l.is_empty());
-                let path = lines.next().unwrap().split(' ').nth(1).unwrap().to_string();
+                // Spare connections are closed without a request.
+                let Some(line) = lines.next() else { continue };
+                let path = line.split(' ').nth(1).unwrap().to_string();
                 lines.for_each(drop);
                 let (status, headers, body) = match files.iter().find(|f| f.0 == path) {
                     Some((_, headers, body)) => ("200 OK", *headers, *body),

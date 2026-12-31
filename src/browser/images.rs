@@ -1,7 +1,8 @@
-//! Decides when the images of a page are loaded, decoded and dropped.
+//! Decides when the images of a page are loaded, decoded, moved and dropped.
 
 use super::{Browser, RELAYOUT_INTERVAL};
-use crate::images::ImageId;
+use crate::canvas::Rect;
+use crate::images::{ImageId, Work};
 use crate::layout::ItemKind;
 use crate::loader::Task;
 use std::collections::HashMap;
@@ -12,6 +13,11 @@ use std::time::Instant;
 const LOAD_DISTANCE: f32 = 3.0;
 const DECODE_DISTANCE: f32 = 1.0;
 const KEEP_DISTANCE: f32 = 2.0;
+/// Well beyond the distance for loading, so that files do not come and go.
+const FORGET_DISTANCE: f32 = 5.0;
+
+/// With more changed parts than this, everything is drawn again.
+const MAX_DAMAGE: usize = 16;
 
 /// What is known about an image that is used on the page.
 struct Use {
@@ -49,6 +55,7 @@ impl Browser {
 
         let images = &mut self.page.images;
         images.retain_bitmaps(|id| uses.get(&id).is_some_and(|u| u.distance <= KEEP_DISTANCE));
+        images.limit_files(|id| uses.get(&id).is_none_or(|u| u.distance > FORGET_DISTANCE));
         let mut uses: Vec<_> = uses.into_iter().collect();
         uses.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance).then(a.0.cmp(&b.0)));
         for (id, used) in uses {
@@ -58,11 +65,17 @@ impl Browser {
             if is_close && let Some(request) = images.start_loading(id) {
                 (self.start)(self.visit, self.cancel.clone(), Task::Image(id, request));
             }
+            let is_visible = used.distance == 0.0;
+            images.set_visible(id, is_visible);
             if used.size.0 > 0.0
                 && used.size.1 > 0.0
-                && let Some((image, size)) = images.start_decoding(id, used.size)
+                && let Some(work) = images.start_decoding(id, used.size, is_visible)
             {
-                (self.start)(self.visit, self.cancel.clone(), Task::Decode(id, image, size));
+                let task = match work {
+                    Work::Decode(image, size) => Task::Decode(id, image, size),
+                    Work::Frame(job) => Task::Frame(Box::new(job)),
+                };
+                (self.start)(self.visit, self.cancel.clone(), task);
             }
         }
     }
@@ -80,7 +93,43 @@ impl Browser {
 
     /// When `tick` has to be called, if at all.
     pub fn wake_at(&self) -> Option<Instant> {
-        self.relayout_due
+        let frame = self.page.images.next_frame_at().filter(|_| !self.is_hidden);
+        self.relayout_due.into_iter().chain(frame).min()
+    }
+
+    /// Whether the window is minimised or covered.
+    pub fn set_hidden(&mut self, is_hidden: bool) {
+        self.is_hidden = is_hidden;
+    }
+
+    /// Shows the frames that are due, and has the ones after them decoded.
+    pub(super) fn animate(&mut self, now: Instant) {
+        if self.is_hidden {
+            return;
+        }
+        let (changed, jobs) = self.page.images.advance(now);
+        for job in jobs {
+            (self.start)(self.visit, self.cancel.clone(), Task::Frame(Box::new(job)));
+        }
+        if changed.is_empty() || self.needs_redraw {
+            return;
+        }
+        let Some(layout) = self.page.current_layout() else { return };
+        let view = self.view();
+        let offset = view.y - self.page.scroll;
+        for item in &layout.items {
+            let ItemKind::Image(index) = item.kind else { continue };
+            if !changed.contains(&layout.images[index as usize].image) {
+                continue;
+            }
+            let shift = |rect: Rect| Rect { y: rect.y + offset, ..rect };
+            let clip = layout.clip(item).map_or(view, |c| view.intersect(shift(c)));
+            let part = shift(item.rect).round_out().intersect(clip.round_out());
+            if part.w > 0.0 && part.h > 0.0 && !self.damage.contains(&part) {
+                self.damage.push(part);
+            }
+        }
+        self.needs_redraw = self.damage.len() > MAX_DAMAGE;
     }
 
     /// Does what has been put off until now.
@@ -88,6 +137,7 @@ impl Browser {
         if self.relayout_due.is_some_and(|due| due <= Instant::now()) {
             self.relayout_in_place();
         }
+        self.animate(Instant::now());
     }
 
     /// Lays the page out again without moving what the user is looking at.

@@ -8,6 +8,9 @@ use crate::form::{self, Control};
 use crate::layout::{Item, ItemKind, Text};
 use crate::page::Page;
 
+/// How far things can be drawn outside of their boxes.
+const MARGIN: f32 = 16.0;
+
 const WHITE: Color = 0xffffff;
 const TEXT: Color = 0x202122;
 const FAINT: Color = 0xa2a9b1;
@@ -20,6 +23,22 @@ const FIELD_COLORS: Colors =
 impl Browser {
     /// Draws everything into a buffer of `width * height` pixels.
     pub fn draw(&mut self, pixels: &mut [u32]) {
+        self.damage.clear();
+        self.draw_part(pixels, Rect::new(0.0, 0.0, self.width as f32, self.height as f32));
+    }
+
+    /// What has changed since the last call. `None` if it is everything.
+    pub fn take_damage(&mut self) -> Option<Vec<Rect>> {
+        let damage = std::mem::take(&mut self.damage);
+        (!std::mem::take(&mut self.needs_redraw)).then_some(damage)
+    }
+
+    pub fn is_damaged(&self) -> bool {
+        self.needs_redraw || !self.damage.is_empty()
+    }
+
+    /// Draws only a part, in whole pixels, and leaves the rest as it is.
+    pub fn draw_part(&mut self, pixels: &mut [u32], part: Rect) {
         self.needs_redraw = false;
         if self.page.current_layout().is_none() {
             self.relayout();
@@ -31,6 +50,7 @@ impl Browser {
             field.reveal_cursor(&mut self.fonts, editor);
         }
         let mut canvas = Canvas::new(pixels, self.width);
+        canvas.set_limit(part);
         let view = self.view();
         canvas.set_clip(view);
         let Some(layout) = self.page.current_layout() else { return };
@@ -40,9 +60,11 @@ impl Browser {
         }
         canvas.fill(view, layout.background);
         let offset = view.y - self.page.scroll;
+        // Text can stick out of its box a little.
+        let seen = view.intersect(part.inset(-MARGIN * self.scale));
         for (i, item) in layout.items.iter().enumerate() {
             let y = item.rect.y + offset;
-            if y < view.y + view.h && y + item.rect.h > view.y {
+            if y < seen.y + seen.h && y + item.rect.h > seen.y {
                 let rect = Rect { y, ..item.rect };
                 let clip = layout.clip(item).map_or(view, |c| view.intersect(Rect { y: c.y + offset, ..c }));
                 canvas.set_clip(clip);

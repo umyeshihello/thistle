@@ -48,6 +48,12 @@ impl Rect {
         Rect::new(x, y, right - x, bottom - y)
     }
 
+    /// The whole pixels that it touches.
+    pub fn round_out(&self) -> Rect {
+        let (x, y) = (self.x.floor(), self.y.floor());
+        Rect::new(x, y, (self.x + self.w).ceil() - x, (self.y + self.h).ceil() - y)
+    }
+
     pub fn inset(&self, by: f32) -> Rect {
         Rect::new(self.x + by, self.y + by, self.w - 2.0 * by, self.h - 2.0 * by)
     }
@@ -58,18 +64,27 @@ pub struct Canvas<'a> {
     width: usize,
     /// Left, top, right, bottom. Always inside the buffer.
     clip: [usize; 4],
+    /// What the clip can never go beyond.
+    limit: [usize; 4],
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: usize) -> Self {
         let height = pixels.len() / width.max(1);
-        Canvas { pixels, width, clip: [0, 0, width, height] }
+        let limit = [0, 0, width, height];
+        Canvas { pixels, width, clip: limit, limit }
     }
 
     /// Restricts drawing to a rectangle until the next call.
     pub fn set_clip(&mut self, rect: Rect) {
+        self.clip = bounds(rect, self.limit);
+    }
+
+    /// Restricts all drawing from now on to a rectangle.
+    pub fn set_limit(&mut self, rect: Rect) {
         let height = self.pixels.len() / self.width.max(1);
-        self.clip = bounds(rect, [0, 0, self.width, height]);
+        self.limit = bounds(rect, [0, 0, self.width, height]);
+        self.clip = self.limit;
     }
 
     pub fn fill(&mut self, rect: Rect, color: Color) {

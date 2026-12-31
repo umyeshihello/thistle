@@ -5,7 +5,8 @@ use super::Bitmap;
 use std::ops::Range;
 
 /// All weights of one pixel of the result add up to this.
-const ONE: u32 = 1 << 16;
+/// A product with a colour then fits into what processors multiply fastest.
+const ONE: u32 = 1 << 15;
 
 /// Which pixels one pixel of the result covers, and how much of it each does.
 struct Area {
@@ -54,28 +55,37 @@ pub struct Scaler {
     /// Empty if the size stays the same.
     columns: Areas,
     rows: Areas,
-    /// The current row, already shrunk horizontally, with 8 bits of fraction.
-    row: Vec<[u32; 4]>,
-    /// The sum of the rows that belong to the next row of the result.
+    /// The sum of the rows that belong to the next row of the result. Adding
+    /// up whole rows first is fast, and leaves fewer of them to shrink.
     sums: Vec<[u32; 4]>,
+    /// The current row, as the bytes of pixels like those of the result.
+    /// Processors can work on many of them at once in this form.
+    row: Vec<[u8; 4]>,
     y: usize,
 }
 
 impl Scaler {
     /// `to` must not be larger than `from` in any direction.
     pub fn new(from: (u32, u32), to: (u32, u32)) -> Scaler {
+        Scaler::reusing(from, to, Vec::new())
+    }
+
+    /// Puts the result into memory that is no longer needed.
+    pub fn reusing(from: (u32, u32), to: (u32, u32), mut pixels: Vec<u32>) -> Scaler {
         let wide = |(w, h): (u32, u32)| (w as usize, h as usize);
         let (from, to) = (wide(from), wide(to));
+        pixels.clear();
+        pixels.reserve_exact(to.0 * to.1);
         let changed = if from == to { (0, 0) } else { to };
         Scaler {
             from,
             to,
-            pixels: Vec::with_capacity(to.0 * to.1),
+            pixels,
             all: u32::MAX,
             columns: Areas::new(from.0, changed.0),
             rows: Areas::new(from.1, changed.1),
-            row: vec![[0; 4]; changed.0],
-            sums: vec![[0; 4]; changed.0],
+            sums: vec![[0; 4]; if from == to { 0 } else { from.0 }],
+            row: Vec::new(),
             y: 0,
         }
     }
@@ -84,52 +94,65 @@ impl Scaler {
     /// RGB or RGBA. The result has fewer rows if `from` was not reached.
     pub fn push<const N: usize>(&mut self, row: &[u8]) {
         let (row, _) = row[..self.from.0 * N].as_chunks::<N>();
+        self.add(row.iter().map(|p| pack(premultiplied(*p))));
+    }
+
+    /// Adds the next row as pixels like those of the result.
+    pub fn push_pixels(&mut self, row: &[u32]) {
+        self.add(row[..self.from.0].iter().copied());
+    }
+
+    #[inline(always)]
+    fn add(&mut self, row: impl Iterator<Item = u32>) {
         if self.y >= self.from.1 {
             return;
         }
         if self.columns.areas.is_empty() {
             let start = self.pixels.len();
-            self.pixels.extend(row.iter().map(|p| pack(premultiplied(*p))));
-            if N == 2 || N == 4 {
-                self.all = self.pixels[start..].iter().fold(self.all, |all, p| all & p);
-            }
+            self.pixels.extend(row);
+            self.all = self.pixels[start..].iter().fold(self.all, |all, p| all & p);
             self.y += 1;
             return;
         }
-
-        for (out, area) in self.row.iter_mut().zip(&self.columns.areas) {
-            // Two channels are added up in each number, 32 bits apart.
-            let (mut red_green, mut blue_alpha) = (0u64, 0u64);
-            for (pixel, weight) in row[area.first..].iter().zip(&self.columns.weights[area.weights.clone()]) {
-                let [r, g, b, a] = premultiplied(*pixel);
-                let weight = u64::from(*weight);
-                red_green += (u64::from(r) << 32 | u64::from(g)) * weight;
-                blue_alpha += (u64::from(b) << 32 | u64::from(a)) * weight;
-            }
-            *out = [(red_green >> 40) as u32, red_green as u32 >> 8, (blue_alpha >> 40) as u32, blue_alpha as u32 >> 8];
-        }
+        self.row.clear();
+        self.row.extend(row.map(u32::to_le_bytes));
 
         // This row can be the last of one row of the result and the first of
         // the next.
         while let Some(area) = self.rows.areas.get(self.pixels.len() / self.to.0) {
             let Some(index) = self.y.checked_sub(area.first).filter(|i| *i < area.weights.len()) else { break };
-            let weight = self.rows.weights[area.weights.start + index];
-            for (sum, value) in self.sums.iter_mut().zip(&self.row) {
-                for i in 0..4 {
-                    sum[i] += value[i] * weight;
-                }
+            // At most ONE, so nothing is lost.
+            let weight = self.rows.weights[area.weights.start + index] as u16;
+            let is_last = index + 1 == area.weights.len();
+            for (sum, byte) in self.sums.as_flattened_mut().iter_mut().zip(self.row.as_flattened()) {
+                *sum += u32::from(*byte) * u32::from(weight);
             }
-            if index + 1 < area.weights.len() {
+            if !is_last {
                 break;
             }
-            for sum in &mut self.sums {
-                let pixel = pack(sum.map(|c| (c + (1 << 23)) >> 24));
-                self.all &= pixel;
-                self.pixels.push(pixel);
-                *sum = [0; 4];
-            }
+            self.finish_row();
         }
         self.y += 1;
+    }
+
+    /// Shrinks the sum of some rows horizontally.
+    fn finish_row(&mut self) {
+        for area in &self.columns.areas {
+            // Two channels are added up in each number, 32 bits apart.
+            let (mut blue_green, mut red_alpha) = (0u64, 0u64);
+            for (sum, weight) in self.sums[area.first..].iter().zip(&self.columns.weights[area.weights.clone()]) {
+                // Keeps 8 bits of fraction, which makes the result 31 bits long.
+                let [b, g, r, a] = sum.map(|c| u64::from(c >> 7));
+                let weight = u64::from(*weight);
+                blue_green += (b << 32 | g) * weight;
+                red_alpha += (r << 32 | a) * weight;
+            }
+            let round = |c: u64| ((c as u32) + (1 << 22)) >> 23;
+            let pixel = pack([round(red_alpha >> 32), round(blue_green), round(blue_green >> 32), round(red_alpha)]);
+            self.all &= pixel;
+            self.pixels.push(pixel);
+        }
+        self.sums.fill([0; 4]);
     }
 
     /// What is missing, in damaged files, stays transparent.
@@ -149,7 +172,7 @@ impl Scaler {
 
 /// Red, green, blue and alpha.
 #[inline(always)]
-fn premultiplied<const N: usize>(pixel: [u8; N]) -> [u32; 4] {
+pub fn premultiplied<const N: usize>(pixel: [u8; N]) -> [u32; 4] {
     let at = |i: usize| u32::from(pixel[i]);
     // Rounds correctly without a division.
     let times = |c: u32, alpha: u32| {
@@ -168,7 +191,7 @@ fn premultiplied<const N: usize>(pixel: [u8; N]) -> [u32; 4] {
 }
 
 #[inline(always)]
-fn pack([red, green, blue, alpha]: [u32; 4]) -> u32 {
+pub fn pack([red, green, blue, alpha]: [u32; 4]) -> u32 {
     alpha << 24 | red << 16 | green << 8 | blue
 }
 
