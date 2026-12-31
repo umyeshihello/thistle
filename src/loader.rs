@@ -270,13 +270,14 @@ mod tests {
                 let Some(line) = lines.next() else { continue };
                 let path = line.split(' ').nth(1).unwrap().to_string();
                 lines.for_each(drop);
+                // Before the answer, after which the test can look at it.
+                requests.lock().unwrap().push(path.clone());
                 let (status, headers, body) = match files.iter().find(|f| f.0 == path) {
                     Some((_, headers, body)) => ("200 OK", *headers, *body),
                     None => ("404 Not Found", "Content-Type: text/css", "p{color:red}"),
                 };
                 let head = format!("HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}", body.len());
                 write!(stream.get_mut(), "{head}\r\nConnection: close\r\n\r\n{body}").unwrap();
-                requests.lock().unwrap().push(path);
             }
         });
         (url, log)
