@@ -26,6 +26,10 @@ webpki-roots = "1"
 softbuffer = "0.4"
 winit = "0.30"
 
+[build-dependencies]
+# The icon of the Windows program.
+winresource = { version = "0.1", default-features = false }
+
 [features]
 default = ["asm"]
 # Hand-written assembly for AVIF, several times faster. Needs NASM to build.

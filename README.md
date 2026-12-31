@@ -11,6 +11,9 @@ It loads Wikipedia, and you can follow links, search and go back and forward.
 It understands basic CSS, including external style sheets, and shows SVG, PNG,
 JPEG, WebP and AVIF images. There is no JavaScript yet.
 
+Download it from the [releases](https://github.com/umyeshihello/thistle/releases),
+or build it yourself:
+
 ```sh
 cargo run --release -- wikipedia.com
 ```

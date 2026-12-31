@@ -1,7 +1,7 @@
 
 """Draws the Thistle logo: a thistle in dithered dots. Needs numpy and Pillow.
 
-Usage: python3 logo.py logo.png
+Usage: python3 logo.py logo.png icon.ico
 """
 import math, sys
 import numpy as np
@@ -79,7 +79,51 @@ def bayer(n):
     m = bayer(n // 2)
     return np.block([[4 * m, 4 * m + 2], [4 * m + 3, 4 * m + 1]])
 
-def main(path):
+# At 16 pixels, only something drawn for it is recognisable.
+TINY = """
+...b..bb..b...
+.b.bb.bb.bb.b.
+.bbbbbbbbbbbb.
+..bbbbbbbbbb..
+...bbbbbbbb...
+....bbbbbb....
+....######....
+...#t.tt.t#...
+...#.#tt#.#...
+...#t.tt.t#...
+bb..#.tt.#..bb
+bbb..####..bbb
+.bbb..##..bbb.
+..bbbb##bbbb..
+""".split()
+
+def icon(path):
+    """The Windows icon. Dots would only be noise at these sizes, so small ones
+    use the drawing without them, closer up and with a thinner border."""
+    grey = drawing()
+    ramp = [np.interp(grey, [0, .33, .66, 1], [c[i] for c in PALETTE]) for i in range(3)]
+    plain = Image.fromarray(np.stack(ramp, -1).astype("uint8"))
+    images = []
+    for size in [16, 20, 24, 32, 40, 48, 64, 128, 256]:
+        if size >= 128:
+            images.append(LOGO.resize((size, size), Image.LANCZOS))
+            continue
+        border = max(1, round(size / 16))
+        inner = size - 2 * border
+        image = Image.new("RGBA", (size, size), INK)
+        if size == 16:
+            for y, row in enumerate(TINY):
+                for x, dot in enumerate(row):
+                    image.putpixel((x + 1, y + 1), PALETTE["#bt.".index(dot)])
+        else:
+            image.paste(plain.crop((4, 1, 60, 57)).resize((inner, inner), Image.LANCZOS), (border, border))
+        for x in (0, size - 1):
+            for y in (0, size - 1):
+                image.putpixel((x, y), (0, 0, 0, 0))
+        images.append(image)
+    images[-1].save(path, append_images=images[:-1], sizes=[i.size for i in images])
+
+def main(path, icon_path):
     grey = drawing()
     threshold = np.tile((bayer(4) + .5) / 16, (N // 4, N // 4))
     levels = np.clip(np.floor(grey * 3 + threshold), 0, 3).astype(int)
@@ -105,6 +149,9 @@ def main(path):
         for left in (0, side - w):
             for top in (i * CELL, side - h):
                 out.paste((0, 0, 0, 0), (left, top, left + w, top + CELL))
+    global LOGO
+    LOGO = out
+    icon(icon_path)
     out.quantize(64, method=Image.Quantize.FASTOCTREE).save(path, optimize=True)
 
-main(sys.argv[1])
+main(*sys.argv[1:3])

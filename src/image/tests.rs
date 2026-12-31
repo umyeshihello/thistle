@@ -58,6 +58,13 @@ fn every_kind_of_file() {
     }
 }
 
+/// The AVIF decoder panics because of what this file says about its colours.
+#[test]
+fn survives_panics() {
+    let image = Image::new(include_bytes!("../../tests/damaged/panics.avif")[..].into()).unwrap();
+    assert!(image.decode((40, 30)).is_none());
+}
+
 /// Whatever is in a file, it must neither crash nor take forever.
 #[test]
 fn damaged_files() {

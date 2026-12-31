@@ -148,6 +148,12 @@ impl ApplicationHandler<Done> for App {
         }
         let attributes =
             Window::default_attributes().with_title("Thistle").with_inner_size(LogicalSize::new(1000, 700));
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::IconExtWindows;
+            // The one that build.rs adds to the program.
+            attributes.with_window_icon(winit::window::Icon::from_resource(1, None).ok())
+        };
         let window = Rc::new(event_loop.create_window(attributes).expect("could not create a window"));
         let context = softbuffer::Context::new(event_loop.owned_display_handle()).expect("could not open the display");
         let surface = Surface::new(&context, window.clone()).expect("could not draw into the window");

@@ -174,4 +174,6 @@ and lint yourself.
   cover a lot. Passing tests do not show that a page looks right.
 - Update the README when something becomes supported, or its limits change.
 - One subject per commit, with a message like "Add text selection".
+- To release, raise the version in `Cargo.toml` and push a tag like `v0.1.0`. The
+  release workflow builds everything, and compresses the Windows program with UPX.
 - Report honestly what was tested, what was not, and what is left out.
