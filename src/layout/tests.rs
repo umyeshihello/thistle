@@ -1,12 +1,17 @@
 use super::*;
 use crate::css::Stylesheet;
 use crate::html::parse;
+use crate::style::{Sheet, compute};
+use crate::url::Url;
 use std::sync::Arc;
 
 fn layout(html: &str, css: &str, width: f32) -> (Document, Layout) {
     let doc = parse(html);
     let sheet = Sheet { rules: Arc::new(Stylesheet::parse(css)), media: Vec::new() };
-    let layout = Layout::new(&doc, &[sheet], &mut Fonts::default(), Window { width, height: 500.0, scale: 1.0 });
+    let window = Window { width, height: 500.0, scale: 1.0 };
+    let styles = compute(&doc, &[sheet], window);
+    let mut images = Images::new(Url::parse("http://a/").unwrap());
+    let layout = Layout::new(&doc, &styles, &mut Fonts::default(), &mut images, window);
     (doc, layout)
 }
 
@@ -24,6 +29,7 @@ fn styled(html: &str, css: &str, width: f32) -> Vec<String> {
             ItemKind::Control(control) => format!("{control:?}@{x},{y}"),
             ItemKind::Fill(_) => format!("fill@{x},{y},{w},{h}"),
             ItemKind::Border { .. } => format!("border@{x},{y},{w},{h}"),
+            ItemKind::Image(_) => format!("image@{x},{y},{w},{h}"),
         }
     };
     layout.items.iter().map(describe).collect()
@@ -150,6 +156,13 @@ fn table_widths() {
     // Cells are at least as wide as their longest word.
     let items = plain("<table><tr><td width=5>word<td>b</table>", css);
     assert!(items[1] == "word@0,0" && !items[2].starts_with("fill@5,"), "{items:?}");
+    let items = plain(
+        "<table width=50><tr><td><p>a</table>",
+        "table{float:left;border-spacing:0} td{padding:0} p{margin:0;width:90px;background:red}",
+    );
+    assert_eq!(items[0], "fill@0,0,90,20", "{items:?}");
+    let items = plain("<table width=50><tr><td>word</table>", "table{background:red;float:right} td{width:90px}");
+    assert!(items[0].starts_with("fill@30"), "grows to the left: {items:?}");
     // Boxes can be tables too, and cells do without rows.
     let items = plain("<div><p>a</p><p>b</p></div>", "div{display:table;width:200px} p{display:table-cell}");
     assert_eq!(items, ["a@0,0", "b@96,0"]);
@@ -185,6 +198,88 @@ fn flex_columns() {
     let css = "div{display:flex;flex-direction:column;row-gap:10px;align-items:center} p{margin:0;background:red}";
     let items = plain("<div>x<p style=width:100px>a</p><p style=align-self:stretch>b</p></div>", css);
     assert_eq!([&items[1], &items[3]], ["fill@150,30,100,20", "fill@0,60,400,20"]);
+}
+
+/// An image of 40 * 20 pixels.
+const IMAGE: &str = "src=\"data:,<svg width='40' height='20'/>\"";
+
+#[test]
+fn image_sizes() {
+    let one = |attrs: &str, css: &str| plain(&format!("<img {IMAGE} {attrs}>"), css).join(" ");
+    assert_eq!(one("", ""), "image@0,0,40,20");
+    assert_eq!(one("width=20", ""), "image@0,6,20,10");
+    assert_eq!(one("height=10", ""), "image@0,6,20,10");
+    assert_eq!(one("width=100 height=100", ""), "image@0,0,100,100");
+    assert_eq!(one("width=100 height=100", "img{height:auto}"), "image@0,0,100,50");
+    assert_eq!(one("width=1000 height=500", "img{max-width:100%;height:auto}"), "image@0,0,400,200");
+    assert_eq!(one("", "img{width:50%;display:block}"), "image@0,0,200,100");
+    assert_eq!(one("", "img{max-height:10px}"), "image@0,6,20,10");
+    assert_eq!(one("", "img{min-width:80px}"), "image@0,0,80,40");
+    assert_eq!(one("", "img{padding:5px;box-sizing:border-box;width:50px}"), "image@5,5,40,20");
+    assert_eq!(
+        one("", "img{padding:1px;border:1px solid;background:red}"),
+        "fill@0,0,44,24 border@0,0,44,24 image@2,2,40,20"
+    );
+    assert_eq!(one("", "img{position:absolute;right:0;top:5px}"), "image@360,5,40,20");
+    assert_eq!(one("", "img{display:block;margin:0 auto}"), "image@180,0,40,20");
+    assert_eq!(one("hidden", ""), "");
+    assert_eq!(one("", "img{visibility:hidden}"), "");
+}
+
+#[test]
+fn images_among_text() {
+    // On the baseline, and in the middle of lowercase letters.
+    let items = plain(&format!("a<img {IMAGE}>b"), "");
+    assert_eq!(items[0], "a@0,4");
+    assert!(items[1].ends_with(",0,40,20") && items[2].ends_with(",4"), "{items:?}");
+    let items = plain(&format!("a<img {IMAGE} style=vertical-align:middle>"), "");
+    assert!(items[0] == "a@0,0" && items[1].ends_with(",2,40,20"), "{items:?}");
+    let items = plain(&format!("<img {IMAGE} align=left><p>a"), "p{margin:0}");
+    assert_eq!(items, ["a@40,0", "image@0,0,40,20"]);
+    let items = plain(&format!("<div><img {IMAGE}><p>a</div>"), "div{display:flex} p{margin:0}");
+    assert_eq!(items, ["image@0,0,40,20", "a@40,0"]);
+    let items = plain(&format!("<table><tr><td><img {IMAGE}><td>a</table>"), "table{border-spacing:0} td{padding:0}");
+    assert_eq!(items[0], "image@0,0,40,20");
+    assert!(items[1].starts_with("a@4"), "next to it: {items:?}");
+}
+
+#[test]
+fn images_without_a_size() {
+    assert_eq!(plain("<img src=x width=100 height=50 style='width:50px;height:auto'>", ""), ["image@0,0,50,25"]);
+    assert_eq!(plain("<img src=x>a", ""), ["image@0,16,0,0", "a@0,0"], "takes no space yet");
+    assert_eq!(plain("<img src='data:,x' alt='some text'>", ""), ["some text@0,0"]);
+    assert_eq!(plain("<img src='data:,x' alt=''>a", ""), ["a@0,0"]);
+}
+
+#[test]
+fn inline_svg() {
+    assert_eq!(plain("<svg width=16 height=16><title>t</title></svg>", ""), ["image@0,0,16,16"]);
+    assert_eq!(plain("<svg viewBox='0 0 4 1'></svg>", "svg{display:block}"), ["image@0,0,400,100"]);
+    assert_eq!(plain("<svg viewBox='0 0 4 1'></svg>", "svg{width:2em;height:1em;font-size:10px}"), ["image@0,6,20,10"]);
+    assert_eq!(plain("<svg style=display:none></svg>a", ""), ["a@0,0"]);
+}
+
+#[test]
+fn background_images() {
+    let place = |css: &str| {
+        let (_, layout) = layout("<p>", &format!("{PLAIN}p{{width:100px;height:50px;{css}}}"), 400.0);
+        let item = layout.items.iter().find(|i| matches!(i.kind, ItemKind::Image(_))).unwrap();
+        let ItemKind::Image(index) = item.kind else { unreachable!() };
+        let Rect { x, y, w, h } = layout.images[index as usize].tile(Rect::new(0.0, 0.0, 100.0, 50.0), (40.0, 40.0));
+        [x, y, w, h]
+    };
+    assert_eq!(place("background:url(x)"), [0.0, 0.0, 40.0, 40.0]);
+    assert_eq!(place("background:url(x) right 10px bottom"), [50.0, 10.0, 40.0, 40.0]);
+    assert_eq!(place("background:url(x) center/cover"), [0.0, -25.0, 100.0, 100.0]);
+    assert_eq!(place("background:url(x) center/contain"), [25.0, 0.0, 50.0, 50.0]);
+    assert_eq!(place("background-image:url(x);background-size:50%"), [0.0, 0.0, 50.0, 50.0]);
+    assert_eq!(place("background:url(x);background-size:auto 10px"), [0.0, 0.0, 10.0, 10.0]);
+    let kinds = |css: &str| plain("<p>a", &format!("p{{margin:0;{css}}}")).join(" ");
+    assert_eq!(
+        kinds("background:url(x) red;border:1px solid"),
+        "fill@0,0,400,22 image@0,0,400,22 border@0,0,400,22 a@1,1"
+    );
+    assert_eq!(kinds("background:red;mask-image:url(x)"), "image@0,0,400,20 a@0,0");
 }
 
 #[test]
@@ -224,7 +319,7 @@ fn hidden_things() {
 #[test]
 fn page_background() {
     assert_eq!(plain("a", "body{background:red}"), ["a@0,0"], "not drawn twice");
-    assert_eq!(plain("<p>a", "p{background:red;mask:url(x)}"), ["a@0,16"]);
+    assert_eq!(plain("<p>a", "p{background:red;mask:linear-gradient(red,blue)}"), ["fill@0,16,400,20", "a@0,16"]);
     assert_eq!(layout("", "", 100.0).1.background, 0xffffff);
     assert_eq!(layout("", "body{background:#123456}", 100.0).1.background, 0x123456);
 }

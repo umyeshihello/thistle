@@ -2,12 +2,13 @@
 //! and the basics of Flexible Box Layout).
 //!
 //! `flow` fills columns with lines and floats, `block` handles the boxes in
-//! them, `flex` and `table` arrange boxes in their own ways, and `measure`
-//! finds out how wide contents want to be.
+//! them, `flex` and `table` arrange boxes in their own ways, `image` is about
+//! images, and `measure` finds out how wide contents want to be.
 
 mod block;
 mod flex;
 mod flow;
+mod image;
 mod measure;
 mod table;
 
@@ -15,8 +16,10 @@ use crate::canvas::{Color, Rect, TRANSPARENT};
 use crate::dom::{Document, NodeId, ROOT, Span};
 use crate::font::{Face, Fonts};
 use crate::form::Control;
-use crate::style::{Length, Sheet, Styles, Window, compute};
+use crate::images::Images;
+use crate::style::{Length, Styles, Window};
 use flow::Flow;
+pub use image::Placed;
 use measure::Extent;
 use std::collections::HashMap;
 
@@ -43,10 +46,22 @@ pub enum Gap {
 
 #[derive(Clone, Copy)]
 pub enum ItemKind {
-    Text { text: Text, size: f32, color: Color, face: Face, underline: bool, strike: bool },
+    Text {
+        text: Text,
+        size: f32,
+        color: Color,
+        face: Face,
+        underline: bool,
+        strike: bool,
+    },
     Control(Control),
     Fill(Color),
-    Border { width: f32, color: Color },
+    Border {
+        width: f32,
+        color: Color,
+    },
+    /// An index into `Layout::images`.
+    Image(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -62,22 +77,29 @@ pub struct Layout {
     pub items: Vec<Item>,
     pub height: f32,
     pub background: Color,
+    pub images: Vec<Placed>,
     clips: Vec<Rect>,
     /// The positions of elements that a URL fragment can refer to.
     anchors: Vec<(NodeId, f32)>,
 }
 
 impl Layout {
-    pub fn new(doc: &Document, sheets: &[Sheet], fonts: &mut Fonts, window: Window) -> Layout {
-        let styles = compute(doc, sheets, window);
+    pub fn new(doc: &Document, styles: &Styles, fonts: &mut Fonts, images: &mut Images, window: Window) -> Layout {
         let page = Container { x: 0.0, y: 0.0, width: window.width, waiting: Vec::new() };
-        let empty =
-            Layout { items: Vec::new(), height: 0.0, background: TRANSPARENT, clips: Vec::new(), anchors: Vec::new() };
+        let empty = Layout {
+            items: Vec::new(),
+            height: 0.0,
+            background: TRANSPARENT,
+            images: Vec::new(),
+            clips: Vec::new(),
+            anchors: Vec::new(),
+        };
         let mut layouter = Layouter {
             doc,
-            styles: &styles,
+            styles,
             fonts,
-            scale: window.scale,
+            images,
+            window,
             out: empty,
             overlays: Vec::new(),
             extents: HashMap::new(),
@@ -130,7 +152,8 @@ struct Layouter<'a> {
     doc: &'a Document,
     styles: &'a Styles,
     fonts: &'a mut Fonts,
-    scale: f32,
+    images: &'a mut Images,
+    window: Window,
     out: Layout,
     /// Items of positioned elements, which are drawn on top of the others.
     overlays: Vec<Item>,
@@ -163,13 +186,15 @@ impl Layouter<'_> {
             let clip = usize::from(item.clip).checked_sub(1).map(|i| clips[i]);
             clip.is_none_or(|clip| {
                 let shown = item.rect.intersect(clip);
-                shown.w > self.scale && shown.h > self.scale || clip.w > self.scale && item.rect == shown
+                shown.w > self.window.scale && shown.h > self.window.scale
+                    || clip.w > self.window.scale && item.rect == shown
             })
         });
         out.clips = clips;
         let bottom = out.items.iter().map(|i| i.rect.y + i.rect.h).fold(height, f32::max);
         out.height = bottom;
         out.items.shrink_to_fit();
+        out.images.shrink_to_fit();
         out.clips.shrink_to_fit();
         out.anchors.shrink_to_fit();
         out

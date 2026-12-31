@@ -22,7 +22,9 @@ impl Layouter<'_> {
         }
 
         let is_table = style.display == Display::Table;
-        let is_separate = is_table || style.display == Display::Flex || style.clip || style.flow_root;
+        let image = self.image(id);
+        let is_separate =
+            is_table || image.is_some() || style.display == Display::Flex || style.clip || style.flow_root;
         let margins = margin(1).unwrap_or(0.0) + margin(3).unwrap_or(0.0);
         let (mut left, mut available) = (flow.left, container);
         if is_separate && !flow.floats.is_empty() {
@@ -40,12 +42,13 @@ impl Layouter<'_> {
             let (band_left, band_right) = flow.band(found);
             (left, available) = (band_left, band_right - band_left);
         }
-        let width = match style.width {
-            Some(width) => style.outer_width(width, container),
-            None if is_table => self.shrink_to_fit(id, available - margins),
-            None => available - margins,
+        let width = match (style.width, image) {
+            (Some(width), _) => style.outer_width(width, container),
+            (None, Some(_)) => self.auto_width(id, style, available - margins, container),
+            (None, None) if is_table => self.shrink_to_fit(id, available - margins),
+            (None, None) => available - margins,
         };
-        let width = style.clamp_width(width, container).max(0.0);
+        let width = self.clamp_width(id, style, width, container).max(0.0);
         let free = (available - margins - width).max(0.0);
         let centers = self.doc.parent(id).is_some_and(|p| self.styles.get(p).align == Align::CenterAll);
         let x = left
@@ -128,6 +131,9 @@ impl Layouter<'_> {
             self.finish_flow(&mut flow);
             return flow.y - y;
         }
+        if let Some(image) = self.image(id) {
+            return self.place_image(id, style, image, (x, y), width, container);
+        }
         let outside = self.mark();
         let start = self.begin_box(id, style);
         let from = self.mark();
@@ -155,6 +161,16 @@ impl Layouter<'_> {
         height
     }
 
+    /// Applies the limits of a width. Tables also have to fit their contents,
+    /// unless not even the container does.
+    pub(super) fn clamp_width(&mut self, id: NodeId, style: &Style, width: f32, container: f32) -> f32 {
+        let width = style.clamp_width(width, container);
+        match style.display {
+            Display::Table | Display::InlineTable => width.max(self.content_min(id, style).min(container)),
+            _ => width,
+        }
+    }
+
     /// The width of a box that is as wide as its contents, if they fit.
     pub(super) fn shrink_to_fit(&mut self, id: NodeId, available: f32) -> f32 {
         self.extent(id).max.min(available).max(0.0)
@@ -166,9 +182,9 @@ impl Layouter<'_> {
         let margins = margin(1) + margin(3);
         let width = match style.width {
             Some(width) => style.outer_width(width, container),
-            None => self.shrink_to_fit(id, container - margins),
+            None => self.auto_width(id, style, container - margins, container),
         };
-        let width = style.clamp_width(width, container);
+        let width = self.clamp_width(id, style, width, container);
         // Floats never go above earlier ones.
         let above = flow.floats.last().map_or(f32::MIN, |f| f.top);
         let y = flow.next_y().max(above).max(flow.floats_bottom(style.clear));
@@ -193,10 +209,12 @@ impl Layouter<'_> {
         let (left, right) = (inset(3), inset(1));
         let width = match (style.width, left, right) {
             (Some(width), ..) => style.outer_width(width, container),
-            (None, Some(left), Some(right)) => container - left - right - margin(1) - margin(3),
-            _ => self.shrink_to_fit(id, container),
+            (None, Some(left), Some(right)) if self.image(id).is_none() => {
+                container - left - right - margin(1) - margin(3)
+            }
+            _ => self.auto_width(id, style, container, container),
         };
-        let width = style.clamp_width(width, container).max(0.0);
+        let width = self.clamp_width(id, style, width, container).max(0.0);
         let x = match (left, right) {
             (Some(left), Some(right)) if style.margin[1].is_none() && style.margin[3].is_none() => {
                 parent_x + left + (container - left - right - width) / 2.0
@@ -267,7 +285,11 @@ impl Layouter<'_> {
     /// Reserves the items of a box and returns the index of the first.
     pub(super) fn begin_box(&mut self, id: NodeId, style: &Style) -> usize {
         let start = self.out.items.len();
-        for (rect, kind) in self.decorations(id, style, Rect::default()) {
+        let decorations = self.decorations(id, style, Rect::default());
+        for (rect, mut kind) in decorations {
+            if let ItemKind::Image(_) = kind {
+                kind = self.background_image(style).unwrap_or(ItemKind::Fill(TRANSPARENT));
+            }
             self.push(rect, id, kind, Gap::None);
         }
         start
@@ -287,7 +309,11 @@ impl Layouter<'_> {
     pub(super) fn end_box(&mut self, start: usize, id: NodeId, style: &Style, rect: Rect) {
         for (i, (rect, kind)) in self.decorations(id, style, rect).into_iter().enumerate() {
             let item = &mut self.out.items[start + i];
-            (item.rect, item.kind, item.node) = (rect, kind, id);
+            (item.rect, item.node) = (rect, id);
+            // Images were chosen when the item was reserved.
+            if !matches!(kind, ItemKind::Image(_)) {
+                item.kind = kind;
+            }
         }
     }
 }
@@ -299,8 +325,11 @@ fn decorations(style: &Style, rect: Rect) -> Vec<(Rect, ItemKind)> {
     if style.is_hidden() {
         return items;
     }
-    if style.background != TRANSPARENT && !style.masked {
+    if style.background != TRANSPARENT && style.mask.is_none() {
         items.push((rect, ItemKind::Fill(style.background)));
+    }
+    if style.image.is_some() || style.mask.is_some() {
+        items.push((rect, ItemKind::Image(0)));
     }
     let widths = [0, 1, 2, 3].map(|side| style.border(side));
     let colors = [0, 1, 2, 3].map(|side| style.border_color(side));

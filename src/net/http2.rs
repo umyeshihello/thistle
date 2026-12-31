@@ -1,5 +1,5 @@
-//! HTTP/2 (RFC 9113). One request at a time per connection, which is all a
-//! browser without subresources needs; streams are otherwise fully framed.
+//! HTTP/2 (RFC 9113). One thread drives a connection, with any number of
+//! requests on it at the same time.
 
 use super::{Error, Header, MAX_BODY, Request, Response, header, hpack, protocol_error, request_headers};
 use std::io::{BufReader, Read, Write};
@@ -10,6 +10,8 @@ const MAX_FRAME_SIZE: usize = 16384;
 const DEFAULT_WINDOW: i64 = 65535;
 /// Our receive window. Large enough that the server rarely waits for updates.
 const RECEIVE_WINDOW: u32 = 4 << 20;
+/// How many requests to send at the same time at most.
+const MAX_STREAMS: usize = 64;
 const MAX_HEADER_BLOCK: usize = 256 * 1024;
 
 // Frame types (section 6).
@@ -32,6 +34,7 @@ const PRIORITY: u8 = 0x20;
 
 // Settings (section 6.5.2) and error codes (section 7).
 const ENABLE_PUSH: u16 = 2;
+const MAX_CONCURRENT_STREAMS: u16 = 3;
 const INITIAL_WINDOW_SIZE: u16 = 4;
 const PEER_MAX_FRAME_SIZE: u16 = 5;
 const NO_ERROR: u32 = 0;
@@ -54,11 +57,13 @@ pub struct Connection<S> {
     unacknowledged: u32,
     peer_initial_window: i64,
     peer_max_frame: usize,
+    /// How many requests the server accepts at the same time.
+    max_streams: usize,
     /// Whether another request may be sent on this connection.
     pub reusable: bool,
 }
 
-/// The state of the one active stream.
+/// The state of one stream.
 #[derive(Default)]
 struct Exchange {
     id: u32,
@@ -70,6 +75,22 @@ struct Exchange {
     headers: Option<(u16, Vec<Header>)>,
     body: Vec<u8>,
     done: bool,
+    /// Why the server gave up on this stream.
+    failed: Option<Error>,
+}
+
+impl Exchange {
+    fn finish(self) -> Result<Response, Error> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let (status, headers) = self.headers.ok_or_else(|| protocol_error("body without headers"))?;
+        let expected = header(&headers, "content-length").and_then(|l| l.parse().ok());
+        if expected.is_some_and(|l: usize| l != self.body.len()) && status != 304 {
+            return Err(protocol_error("wrong content-length"));
+        }
+        Ok(Response { status, headers, body: self.body })
+    }
 }
 
 impl<S: Read + Write> Connection<S> {
@@ -82,6 +103,7 @@ impl<S: Read + Write> Connection<S> {
             unacknowledged: 0,
             peer_initial_window: DEFAULT_WINDOW,
             peer_max_frame: MAX_FRAME_SIZE,
+            max_streams: MAX_STREAMS,
             reusable: true,
         };
         let mut hello = PREFACE.to_vec();
@@ -99,32 +121,70 @@ impl<S: Read + Write> Connection<S> {
     }
 
     pub fn send(&mut self, request: &Request) -> Result<Response, Error> {
+        let (mut pending, mut result) = (Some(request), None);
+        let (_, error) = self.run(&mut || pending.take(), &mut |_, response| result = Some(response));
+        result.or(error.map(Err)).unwrap_or_else(|| Err(protocol_error("no response")))
+    }
+
+    /// Sends requests as long as `next` has some, many at the same time, and
+    /// passes each response to `done` as soon as it is complete. If the
+    /// connection breaks, returns what was not answered along with the reason.
+    pub fn run<T: AsRef<Request>>(
+        &mut self,
+        next: &mut dyn FnMut() -> Option<T>,
+        done: &mut dyn FnMut(T, Result<Response, Error>),
+    ) -> (Vec<T>, Option<Error>) {
         self.reusable = false;
-        let mut exchange = Exchange { id: self.next_stream, ..Exchange::default() };
-        exchange.send_window = self.peer_initial_window;
-        self.next_stream += 2;
-
-        let result = self.send_request(request, &mut exchange).and_then(|()| {
-            while !exchange.done {
-                self.receive(&mut exchange)?;
+        let mut active = Vec::new();
+        let mut waiting = Vec::new();
+        loop {
+            let error = match self.advance(next, &mut active, &mut waiting) {
+                Ok(true) => None,
+                Ok(false) => {
+                    self.reusable = !self.going_away();
+                    return (Vec::new(), None);
+                }
+                Err(error) => Some(error),
+            };
+            // Also after an error, as some may have been answered before it.
+            for i in (0..active.len()).rev().filter(|i| active[*i].done).collect::<Vec<_>>() {
+                done(waiting.swap_remove(i), active.swap_remove(i).finish());
             }
-            Ok(())
-        });
-        if let Err(error) = result {
-            if matches!(error, Error::Protocol(_)) {
-                // Say why before hanging up: last stream 0, PROTOCOL_ERROR.
-                let _ = self.write_frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 1]);
+            if let Some(error) = error {
+                if matches!(error, Error::Protocol(_)) {
+                    // Say why before hanging up: last stream 0, PROTOCOL_ERROR.
+                    let _ = self.write_frame(GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 1]);
+                }
+                return (waiting, Some(error));
             }
-            return Err(error);
         }
+    }
 
-        let (status, headers) = exchange.headers.ok_or_else(|| protocol_error("body without headers"))?;
-        let expected = header(&headers, "content-length").and_then(|l| l.parse().ok());
-        if expected.is_some_and(|l: usize| l != exchange.body.len()) && status != 304 {
-            return Err(protocol_error("wrong content-length"));
+    /// Sends new requests and then handles one frame. Returns false when there
+    /// is nothing left to do.
+    fn advance<T: AsRef<Request>>(
+        &mut self,
+        next: &mut dyn FnMut() -> Option<T>,
+        active: &mut Vec<Exchange>,
+        waiting: &mut Vec<T>,
+    ) -> Result<bool, Error> {
+        while active.len() < self.max_streams && !self.going_away() {
+            let Some(ticket) = next() else { break };
+            active.push(Exchange {
+                id: self.next_stream,
+                send_window: self.peer_initial_window,
+                ..Exchange::default()
+            });
+            self.next_stream += 2;
+            waiting.push(ticket);
+            let last = active.len() - 1;
+            self.send_request(waiting[last].as_ref(), active)?;
         }
-        self.reusable = self.next_stream < 1 << 31 && !self.going_away();
-        Ok(Response { status, headers, body: exchange.body })
+        if active.is_empty() {
+            return Ok(false);
+        }
+        self.receive(active)?;
+        Ok(true)
     }
 
     /// GOAWAY is recorded by using up the stream ids.
@@ -132,7 +192,10 @@ impl<S: Read + Write> Connection<S> {
         self.next_stream >= 1 << 31
     }
 
-    fn send_request(&mut self, request: &Request, exchange: &mut Exchange) -> Result<(), Error> {
+    /// Sends the request for the last of the active streams.
+    fn send_request(&mut self, request: &Request, active: &mut [Exchange]) -> Result<(), Error> {
+        let current = active.len() - 1;
+        let id = active[current].id;
         let (authority, target) = (request.url.authority(), request.url.target());
         let mut headers = vec![
             (":method", request.method()),
@@ -153,33 +216,33 @@ impl<S: Read + Write> Connection<S> {
             if chunks.peek().is_none() {
                 flags |= END_HEADERS;
             }
-            push_frame(&mut frames, kind, flags, exchange.id, chunk);
+            push_frame(&mut frames, kind, flags, id, chunk);
             (kind, flags) = (CONTINUATION, 0);
         }
         self.io.get_mut().write_all(&frames)?;
         self.io.get_mut().flush()?;
 
-        while !body.is_empty() && !exchange.done {
-            let window = self.send_window.min(exchange.send_window).max(0) as usize;
+        while !body.is_empty() && !active[current].done {
+            let window = self.send_window.min(active[current].send_window).max(0) as usize;
             if window == 0 {
-                self.receive(exchange)?;
+                self.receive(active)?;
                 continue;
             }
             let (chunk, rest) = body.split_at(body.len().min(window).min(self.peer_max_frame));
             body = rest;
             self.send_window -= chunk.len() as i64;
-            exchange.send_window -= chunk.len() as i64;
+            active[current].send_window -= chunk.len() as i64;
             let flags = if body.is_empty() { END_STREAM } else { 0 };
-            self.write_frame(DATA, flags, exchange.id, chunk)?;
+            self.write_frame(DATA, flags, id, chunk)?;
         }
         Ok(())
     }
 
     /// Reads and handles one frame.
-    fn receive(&mut self, exchange: &mut Exchange) -> Result<(), Error> {
+    fn receive(&mut self, active: &mut [Exchange]) -> Result<(), Error> {
         let frame = self.read_frame()?;
-        let ours = frame.stream == exchange.id;
-        if exchange.block.is_some() && !(frame.kind == CONTINUATION && ours) {
+        let open_block = active.iter().find(|e| e.block.is_some()).map(|e| e.id);
+        if open_block.is_some_and(|id| frame.kind != CONTINUATION || frame.stream != id) {
             return Err(protocol_error("interrupted header block"));
         }
         // Whether the frame type belongs to a stream or to the connection.
@@ -191,11 +254,12 @@ impl<S: Read + Write> Connection<S> {
         if on_stream.is_some_and(|s| s != (frame.stream != 0)) || frame.stream >= self.next_stream {
             return Err(protocol_error("frame on the wrong stream"));
         }
+        let index = active.iter().position(|e| e.id == frame.stream);
         match frame.kind {
             DATA => {
                 let len = frame.payload.len() as u32;
                 let data = strip_padding(&frame)?;
-                if ours {
+                if let Some(exchange) = index.map(|i| &mut active[i]) {
                     if exchange.headers.is_none() || exchange.body.len() + data.len() > MAX_BODY {
                         return Err(protocol_error("unexpected or oversized body"));
                     }
@@ -218,17 +282,17 @@ impl<S: Read + Write> Connection<S> {
                 if frame.flags & PRIORITY != 0 {
                     block = block.get(5..).ok_or_else(|| protocol_error("short HEADERS frame"))?;
                 }
-                if !ours {
-                    // Header blocks change the decoder's state, so none may be skipped.
-                    return Err(protocol_error("HEADERS on a closed stream"));
-                }
+                // Header blocks change the decoder's state, so none may be skipped.
+                let exchange = index.map(|i| &mut active[i]);
+                let exchange = exchange.ok_or_else(|| protocol_error("HEADERS on a closed stream"))?;
                 exchange.block = Some(block.to_vec());
                 exchange.ends_after_block = frame.flags & END_STREAM != 0;
                 self.finish_block(&frame, exchange)?;
             }
             CONTINUATION => {
-                let block = exchange.block.as_mut();
-                let block = block.ok_or_else(|| protocol_error("unexpected CONTINUATION"))?;
+                let unexpected = || protocol_error("unexpected CONTINUATION");
+                let exchange = index.map(|i| &mut active[i]).ok_or_else(unexpected)?;
+                let block = exchange.block.as_mut().ok_or_else(unexpected)?;
                 block.extend_from_slice(&frame.payload);
                 if block.len() > MAX_HEADER_BLOCK {
                     return Err(protocol_error("headers too large"));
@@ -237,8 +301,9 @@ impl<S: Read + Write> Connection<S> {
             }
             RST_STREAM => {
                 let code = be32(&frame.payload, 0)?;
-                if ours && !exchange.done {
-                    return Err(match code {
+                if let Some(exchange) = index.map(|i| &mut active[i]).filter(|e| !e.done) {
+                    exchange.done = true;
+                    exchange.failed = Some(match code {
                         REFUSED_STREAM => Error::Unprocessed,
                         _ => Error::Protocol(format!("stream reset by server (HTTP/2 error {code})")),
                     });
@@ -253,9 +318,11 @@ impl<S: Read + Write> Connection<S> {
                     match (id, be32(setting, 2)?) {
                         (INITIAL_WINDOW_SIZE, value @ 0..0x8000_0000) => {
                             // Applies to open streams too (section 6.9.2).
-                            exchange.send_window += i64::from(value) - self.peer_initial_window;
+                            let change = i64::from(value) - self.peer_initial_window;
+                            active.iter_mut().for_each(|e| e.send_window += change);
                             self.peer_initial_window = i64::from(value);
                         }
+                        (MAX_CONCURRENT_STREAMS, value) => self.max_streams = MAX_STREAMS.min(value as usize),
                         (PEER_MAX_FRAME_SIZE, value @ 0x4000..0x100_0000) => self.peer_max_frame = value as usize,
                         (INITIAL_WINDOW_SIZE | PEER_MAX_FRAME_SIZE, _) => {
                             return Err(protocol_error("invalid setting"));
@@ -272,8 +339,8 @@ impl<S: Read + Write> Connection<S> {
                 let last_stream = be32(&frame.payload, 0)? & 0x7fff_ffff;
                 let code = be32(&frame.payload, 4)?;
                 self.next_stream = 1 << 31;
-                if last_stream < exchange.id {
-                    return Err(Error::Unprocessed);
+                for exchange in active.iter_mut().filter(|e| e.id > last_stream) {
+                    (exchange.done, exchange.failed) = (true, Some(Error::Unprocessed));
                 }
                 if code != NO_ERROR {
                     return Err(Error::Protocol(format!("closed by server (HTTP/2 error {code})")));
@@ -282,10 +349,10 @@ impl<S: Read + Write> Connection<S> {
             WINDOW_UPDATE => {
                 let increment = i64::from(be32(&frame.payload, 0)? & 0x7fff_ffff);
                 let mut unused = 0;
-                let window = match frame.stream {
-                    0 => &mut self.send_window,
-                    _ if ours => &mut exchange.send_window,
-                    _ => &mut unused,
+                let window = match index {
+                    _ if frame.stream == 0 => &mut self.send_window,
+                    Some(index) => &mut active[index].send_window,
+                    None => &mut unused,
                 };
                 *window += increment;
                 if increment == 0 || *window >= 1 << 31 {
@@ -432,6 +499,39 @@ mod tests {
     }
 
     #[test]
+    fn many_requests_at_once() {
+        let mut input = Vec::new();
+        let frames: &[Raw] = &[
+            (SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 2]),
+            (HEADERS, END_HEADERS, 3, OK),
+            (HEADERS, END_HEADERS, 1, OK),
+            (DATA, 0, 1, b"on"),
+            (DATA, END_STREAM, 3, b"two"),
+            (RST_STREAM, 0, 5, &REFUSED_STREAM.to_be_bytes()),
+            (DATA, END_STREAM, 1, b"e"),
+            (HEADERS, 5, 7, OK),
+        ];
+        for (kind, flags, stream, payload) in frames {
+            push_frame(&mut input, *kind, *flags, *stream, payload);
+        }
+        let mut connection = Connection::new(Script::new(input)).unwrap();
+        connection.max_streams = 3;
+        let requests: Vec<_> = ["1", "2", "3", "4", "5"]
+            .map(|path| Request::get(Url::parse(&format!("https://a/{path}")).unwrap()))
+            .into();
+        let mut queue = requests.iter();
+        let mut log = Vec::new();
+        let (left, error) = connection.run(&mut || queue.next(), &mut |request, response| {
+            let body = response.map(|r| String::from_utf8(r.body).unwrap()).unwrap_or("refused".into());
+            log.push(format!("{} {body}", request.url.path));
+        });
+        assert_eq!(log, ["/2 two", "/3 refused", "/1 one", "/4 "]);
+        // The input ends before the last request is answered.
+        assert_eq!(left.iter().map(|r| r.url.path.as_str()).collect::<Vec<_>>(), ["/5"]);
+        assert!(matches!(error, Some(Error::Io(_))) && !connection.reusable);
+    }
+
+    #[test]
     fn uploads_respect_flow_control() {
         let small_window = [0, 4, 0, 0, 0, 10];
         let body = "x".repeat(70_000);
@@ -457,7 +557,8 @@ mod tests {
         for frame in [(RST_STREAM, 0, 1, &REFUSED_STREAM.to_be_bytes()[..]), (GOAWAY, 0, 0, &[0; 8])] {
             let (result, connection) = exchange(None, &[frame]);
             assert!(matches!(result, Err(Error::Unprocessed)));
-            assert!(!connection.reusable);
+            // One refused stream says nothing about the next.
+            assert_eq!(connection.reusable, frame.0 == RST_STREAM);
         }
     }
 

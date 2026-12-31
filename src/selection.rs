@@ -77,6 +77,16 @@ impl Selection {
         Some(Selection { anchor, focus: Position { item: last, offset: end.end } })
     }
 
+    /// The same selection in another layout of the same page.
+    pub fn moved(&self, layout: &Layout) -> Option<Selection> {
+        let find = |position: Position| {
+            let contains = |span: Span| span.start <= position.offset && position.offset <= span.end;
+            let (item, ..) = spans(layout).find(|(_, _, span)| contains(*span))?;
+            Some(Position { item, ..position })
+        };
+        Some(Selection { anchor: find(self.anchor)?, focus: find(self.focus)? })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.anchor == self.focus
     }
@@ -124,11 +134,15 @@ impl Selection {
 mod tests {
     use super::*;
     use crate::html::parse;
-    use crate::style::Window;
+    use crate::images::Images;
+    use crate::style::{Window, compute};
+    use crate::url::Url;
 
     fn page(html: &str, width: f32) -> (Document, Layout, Fonts) {
         let (doc, mut fonts) = (parse(html), Fonts::default());
-        let layout = Layout::new(&doc, &[], &mut fonts, Window { width, height: 500.0, scale: 1.0 });
+        let window = Window { width, height: 500.0, scale: 1.0 };
+        let mut images = Images::new(Url::parse("http://a/").unwrap());
+        let layout = Layout::new(&doc, &compute(&doc, &[], window), &mut fonts, &mut images, window);
         (doc, layout, fonts)
     }
 

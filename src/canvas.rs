@@ -1,6 +1,7 @@
 //! Drawing into a buffer of `0x00RRGGBB` pixels.
 
 use crate::font::{Face, Fonts};
+use crate::image::Bitmap;
 
 /// The lowest three bytes are red, green and blue. The highest is how
 /// transparent the colour is, so that plain `0xRRGGBB` numbers are opaque.
@@ -18,7 +19,7 @@ pub fn rgba(red: f32, green: f32, blue: f32, alpha: f32) -> Color {
 }
 
 /// From 0 for invisible to 255 for opaque.
-fn opacity(color: Color) -> u32 {
+pub fn opacity(color: Color) -> u32 {
     255 - (color >> 24)
 }
 
@@ -90,6 +91,59 @@ impl<'a> Canvas<'a> {
         self.fill(Rect::new(x + w - thickness, y, thickness, h), color);
     }
 
+    /// Draws an image into `tile`, stretching it if it has another size, and
+    /// next to that in the directions that it repeats in. With a tint, it is a
+    /// stencil for that colour.
+    pub fn image(&mut self, bitmap: &Bitmap, tile: Rect, repeat: (bool, bool), tint: Option<Color>) {
+        // Rounded like the sizes that images are decoded to.
+        let [x, y] = [tile.x, tile.y].map(|n| n.round().clamp(-1e9, 1e9) as i64);
+        let [w, h] = [tile.w, tile.h].map(|n| n.round().clamp(1.0, 1e9) as i64);
+        let [mut left, mut top, mut right, mut bottom] = self.clip.map(|n| n as i64);
+        if !repeat.0 {
+            (left, right) = (left.max(x), right.min(x + w));
+        }
+        if !repeat.1 {
+            (top, bottom) = (top.max(y), bottom.min(y + h));
+        }
+        if left >= right || top >= bottom || bitmap.pixels.is_empty() {
+            return;
+        }
+        let columns = left as usize..right as usize;
+        let size = (bitmap.width as usize, bitmap.height as usize);
+        let is_exact = (w, h) == (size.0 as i64, size.1 as i64);
+        let samples: Vec<Sample> = match is_exact {
+            true => Vec::new(),
+            false => (left..right).map(|column| Sample::new((column - x).rem_euclid(w), w, size.0)).collect(),
+        };
+        let mut line = vec![0; samples.len()];
+        for row in top..bottom {
+            let inside = (row - y).rem_euclid(h);
+            let start = row as usize * self.width;
+            let below = &mut self.pixels[start + columns.start..start + columns.end];
+            if is_exact {
+                let source = &bitmap.pixels[inside as usize * size.0..][..size.0];
+                let mut from = (left - x).rem_euclid(w) as usize;
+                let mut below = below;
+                while !below.is_empty() {
+                    let count = below.len().min(size.0 - from);
+                    let (part, rest) = below.split_at_mut(count);
+                    put(part, &source[from..from + count], bitmap.is_opaque, tint);
+                    (below, from) = (rest, 0);
+                }
+            } else {
+                let vertical = Sample::new(inside, h, size.1);
+                let upper = &bitmap.pixels[vertical.first * size.0..][..size.0];
+                let lower = &bitmap.pixels[vertical.second * size.0..][..size.0];
+                for (out, across) in line.iter_mut().zip(&samples) {
+                    let upper = mix(upper[across.first], upper[across.second], across.weight);
+                    let lower = mix(lower[across.first], lower[across.second], across.weight);
+                    *out = mix(upper, lower, vertical.weight);
+                }
+                put(below, &line, bitmap.is_opaque, tint);
+            }
+        }
+    }
+
     /// Draws one line of text and returns the x position after it.
     pub fn text(&mut self, fonts: &mut Fonts, at: (f32, f32), face: Face, size: f32, color: Color, text: &str) -> f32 {
         let (mut x, baseline) = (at.0, at.1.round() as i32);
@@ -126,6 +180,51 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// The two pixels that are closest to a position, and how much of the second
+/// to use, from 0 to 256.
+struct Sample {
+    first: usize,
+    second: usize,
+    weight: u32,
+}
+
+impl Sample {
+    /// `at` is a pixel out of `shown`, and `len` the number in the image.
+    fn new(at: i64, shown: i64, len: usize) -> Sample {
+        let position = (at as f32 + 0.5) * len as f32 / shown as f32 - 0.5;
+        let position = position.clamp(0.0, len as f32 - 1.0);
+        let first = position as usize;
+        Sample { first, second: (first + 1).min(len - 1), weight: (position.fract() * 256.0) as u32 }
+    }
+}
+
+/// Mixes two pixels of an image, including their alpha.
+#[inline(always)]
+fn mix(a: u32, b: u32, weight: u32) -> u32 {
+    const EVEN: u32 = 0x00ff_00ff;
+    let low = ((a & EVEN) * (256 - weight) + (b & EVEN) * weight) >> 8 & EVEN;
+    let high = ((a >> 8 & EVEN) * (256 - weight) + (b >> 8 & EVEN) * weight) & !EVEN;
+    low | high
+}
+
+/// Puts pixels of an image on top of what is there.
+fn put(below: &mut [u32], above: &[u32], is_opaque: bool, tint: Option<Color>) {
+    let pixels = below.iter_mut().zip(above);
+    if let Some(tint) = tint {
+        pixels.for_each(|(below, above)| *below = blend(*below, tint, (above >> 24) * opacity(tint) / 255));
+    } else if is_opaque {
+        pixels.for_each(|(below, above)| *below = above & 0xff_ffff);
+    } else {
+        pixels.for_each(|(below, above)| {
+            let alpha = above >> 24;
+            let rest = 256 - (alpha + (alpha >> 7));
+            let faded = |mask: u32| (((*below & mask) * rest) >> 8) & mask;
+            // The image's colours are already multiplied by its alpha.
+            *below = (above & 0xff_ffff) + (faded(0x00ff_00ff) | faded(0x0000_ff00));
+        });
+    }
+}
+
 fn bounds(rect: Rect, clip: [usize; 4]) -> [usize; 4] {
     // Converting to usize turns negative numbers into 0.
     let left = (rect.x.round() as usize).clamp(clip[0], clip[2]);
@@ -156,6 +255,27 @@ mod tests {
         canvas.fill(Rect::new(0.0, 0.0, 4.0, 4.0), 3);
         canvas.text(&mut Fonts::default(), (-9.0, 2.0), Face::Bold, 30.0, 3, "HHH");
         assert_eq!(pixels, [1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn images() {
+        let draw = |bitmap: &Bitmap, tile: Rect, repeat, tint| {
+            let mut pixels = [0xffffff; 8];
+            Canvas::new(&mut pixels, 4).image(bitmap, tile, repeat, tint);
+            pixels
+        };
+        let bitmap = Bitmap { width: 2, height: 1, is_opaque: false, pixels: vec![0xff00_0001, 0x8000_0000] };
+        const W: u32 = 0xffffff;
+        const G: u32 = 0x7e7e7e;
+        let tile = Rect::new(-1.0, 1.0, 2.0, 1.0);
+        assert_eq!(draw(&bitmap, tile, (false, false), None), [W, W, W, W, G, W, W, W]);
+        assert_eq!(draw(&bitmap, tile, (true, false), None), [W, W, W, W, G, 1, G, 1]);
+        assert_eq!(draw(&bitmap, tile, (true, true), Some(5))[..2], [0x7e7e81, 5]);
+        // Stretched, with the average in the middle.
+        let grey = Bitmap { width: 2, height: 1, is_opaque: true, pixels: vec![0xff00_0000, 0xff00_0080] };
+        let wide = draw(&grey, Rect::new(0.0, 0.0, 4.0, 1.0), (false, false), None);
+        assert_eq!(wide, [0, 0x20, 0x60, 0x80, W, W, W, W]);
+        draw(&grey, Rect::new(1e30, -1e30, 1e30, 1e30), (true, true), None);
     }
 
     #[test]

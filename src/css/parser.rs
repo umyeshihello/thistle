@@ -10,7 +10,9 @@ use super::property::{Property, Value};
 use super::selector::{self, Part, Selector};
 use super::shorthand;
 use super::tokenizer::{Token, Tokenizer};
+use crate::url::{Url, is_data_url};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// `@media` and similar blocks inside each other.
 const MAX_NESTING: usize = 10;
@@ -77,6 +79,18 @@ pub struct Stylesheet {
 }
 
 impl Stylesheet {
+    /// Addresses in a style sheet are relative to its own.
+    pub fn resolve_urls(&mut self, base: &Url) {
+        for declaration in &mut self.declarations {
+            if let Declaration::Known { value: Value::Url(url), .. } = declaration
+                && !is_data_url(url)
+                && let Ok(resolved) = base.join(url)
+            {
+                *url = Arc::new(resolved.to_string());
+            }
+        }
+    }
+
     pub fn parse(css: &str) -> Stylesheet {
         let mut sheet = Stylesheet::default();
         sheet.parse_rules(css, None, 0);

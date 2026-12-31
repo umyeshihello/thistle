@@ -117,6 +117,16 @@ fn draw_item(
 ) {
     let line = scale.max(1.0).round();
     match item.kind {
+        ItemKind::Image(index) => {
+            let Some(placed) = page.current_layout().and_then(|l| l.images.get(index as usize)) else { return };
+            // Until it is there, the place stays empty.
+            let (Some(bitmap), Some((w, h))) = (page.images.bitmap(placed.image), page.images.size(placed.image))
+            else {
+                return;
+            };
+            canvas.set_clip(clip.intersect(rect));
+            canvas.image(bitmap, placed.tile(rect, (w * scale, h * scale)), placed.repeat, placed.tint);
+        }
         ItemKind::Fill(color) => canvas.fill(rect, color),
         ItemKind::Border { width, color } => canvas.border(rect, width, color),
         ItemKind::Text { text, size, color, face, underline, strike } => {

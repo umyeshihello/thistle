@@ -4,6 +4,7 @@ use super::calc::{Calc, calc, is_calc, length};
 use super::color;
 use super::tokenizer::{Token, Tokenizer};
 use crate::canvas::Color;
+use std::sync::Arc;
 
 /// Defines an enum whose variants have a CSS name.
 macro_rules! named {
@@ -61,6 +62,8 @@ named! {
         Visible "visible", Hidden "hidden", Collapse "collapse", Scroll "scroll", Clip "clip",
         Separate "separate", ContentBox "content-box", BorderBox "border-box",
         Solid "solid", Dashed "dashed", Dotted "dotted", Double "double",
+        Cover "cover", Contain "contain", Fill "fill", ScaleDown "scale-down",
+        Repeat "repeat", NoRepeat "no-repeat",
         Groove "groove", Ridge "ridge", Inset "inset", Outset "outset", Thin "thin", Thick "thick",
     }
 }
@@ -68,7 +71,13 @@ named! {
 named! {
     Property {
         Display "display", Position "position", Float "float", Clear "clear",
-        Color "color", BackgroundColor "background-color", MaskImage "mask-image",
+        Color "color", BackgroundColor "background-color",
+        BackgroundImage "background-image", MaskImage "mask-image",
+        // Where either of them goes. The width can also be "cover" and "contain".
+        BackgroundX "background-position-x", BackgroundY "background-position-y",
+        BackgroundWidth "-thistle-background-width", BackgroundHeight "-thistle-background-height",
+        BackgroundRepeatX "-thistle-background-repeat-x", BackgroundRepeatY "-thistle-background-repeat-y",
+        ObjectFit "object-fit", Fill "fill", Stroke "stroke",
         FontSize "font-size", FontWeight "font-weight", FontStyle "font-style", FontFamily "font-family",
         LineHeight "line-height", TextAlign "text-align", TextDecoration "text-decoration",
         WhiteSpace "white-space", VerticalAlign "vertical-align", ListStyle "list-style-type",
@@ -116,6 +125,8 @@ pub enum Value {
     /// The result of `calc()`.
     Calc(Box<Sum>),
     Color(Color),
+    /// In a thin pointer, because it would make all other values larger too.
+    Url(Arc<String>),
 }
 
 // What a property accepts besides its keywords.
@@ -131,6 +142,8 @@ impl Property {
         matches!(
             self,
             Color
+                | Fill
+                | Stroke
                 | FontSize
                 | FontWeight
                 | FontStyle
@@ -180,7 +193,13 @@ impl Property {
             Color | BackgroundColor | BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
                 (&[K::CurrentColor], COLOR)
             }
-            MaskImage => (&[K::None, K::Auto], 0),
+            Fill | Stroke => (&[K::None, K::CurrentColor], COLOR),
+            BackgroundImage | MaskImage => (&[K::None], 0),
+            BackgroundX | BackgroundY => (&[], SIZE | NEGATIVE),
+            BackgroundWidth => (&[K::Auto, K::Cover, K::Contain], SIZE),
+            BackgroundHeight => (&[K::Auto], SIZE),
+            BackgroundRepeatX | BackgroundRepeatY => (&[K::Repeat, K::NoRepeat], 0),
+            ObjectFit => (&[K::Fill, K::Contain, K::Cover, K::None, K::ScaleDown], 0),
             FontSize => (
                 &[K::XxSmall, K::XSmall, K::Small, K::Medium, K::Large, K::XLarge, K::XxLarge, K::Smaller, K::Larger],
                 SIZE,

@@ -8,15 +8,17 @@ A small web browser with its own engine, written from scratch in Rust. No
 WebView, Chromium or WebKit. It runs on Linux and Windows.
 
 It loads Wikipedia, and you can follow links, search and go back and forward.
-It understands basic CSS, including external style sheets. There is no JavaScript
-or image support yet.
+It understands basic CSS, including external style sheets, and shows SVG, PNG,
+JPEG, WebP and AVIF images. There is no JavaScript yet.
 
 ```sh
 cargo run --release -- wikipedia.com
 ```
 
 On Linux you need X11 or Wayland. Building on either system needs a C compiler,
-for the TLS library.
+for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
+(`apt install nasm` or `winget install nasm`). Without NASM, build with
+`--no-default-features`, which makes AVIF images several times slower.
 
 ## Controls
 
@@ -33,22 +35,39 @@ for the TLS library.
 | Module | Job |
 |---|---|
 | `url` | URL parsing and resolution (RFC 3986, WHATWG URL) |
-| `net` | HTTP/1.1 (RFC 9112), HTTP/2 (RFC 9113), HPACK (RFC 7541), gzip (RFC 1951/1952), redirects, connection reuse |
-| `loader` | Loading pages with their style sheets, `@import`, style sheet cache |
+| `net` | HTTP/1.1 (RFC 9112), HTTP/2 (RFC 9113), HPACK (RFC 7541), gzip (RFC 1951/1952), redirects, connection reuse, many requests at once |
+| `loader`, `pool` | Loading pages, style sheets and images in the background, and the cache (RFC 9111) |
+| `image` | Decoding image files, straight to the size they are shown at |
+| `images` | The images of a page: `srcset`, `<picture>`, inline SVG, and what is loaded and in memory |
 | `html` | Tokenizer and tree builder, with the error recovery of the HTML standard |
 | `dom` | The document tree |
 | `css` | CSS parsing: syntax, selectors, properties, media queries |
 | `style` | The cascade: which rules apply to an element, and its resulting style. `ua.css` has the defaults. |
-| `layout` | Block, inline, float, flexbox, table and positioned layout, one file each |
+| `layout` | Block, inline, float, flexbox, table, image and positioned layout, one file each |
 | `canvas`, `font` | Drawing pixels and text |
 | `editor`, `field`, `selection` | Editing text fields and selecting page text |
 | `form`, `page`, `browser` | Forms, navigation, history and input |
 | `main.rs` | The only part that knows about windows |
 
 Libraries are used only for TLS (`rustls`), opening a window (`winit`,
-`softbuffer`), the clipboard (`arboard`) and reading font files (`ab_glyph`, `memmap2`).
+`softbuffer`), the clipboard (`arboard`), reading font files (`ab_glyph`, `memmap2`)
+and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`,
+`re_rav1d`, `resvg`).
 
-`cargo run --release --example bench <url>` times each stage for a page.
+`cargo run --release --example bench <url>` times each stage for a page, and
+`--example images <file>` does so for image files.
+
+## Images
+
+- Image files are loaded when they come close to the visible part of the page,
+  all at the same time where the server speaks HTTP/2.
+- They are decoded on up to 8 threads, directly to the size they are shown at.
+  Large JPEGs are decoded at a fraction of their size to begin with.
+- Only images in or near the visible part of the page stay in memory as pixels.
+- **Supported**: `<img>`, `srcset`, `<picture>`, `loading=lazy`, `data:` URLs,
+  inline `<svg>` with `<use>`, `background-image`, `mask-image`, `object-fit`.
+- **Not supported yet**: GIF, animations (the first image is shown), colour
+  profiles, HDR, AVIF images made of a grid, and more than one background image.
 
 ## CSS support
 
@@ -60,12 +79,12 @@ Libraries are used only for TLS (`rustls`), opening a window (`winit`,
   `display` (block, inline, flex, table), `float`, `position`, `overflow`,
   `visibility`, `opacity: 0`, and `translate`.
 - **Not supported yet**: grid, `::before` and `::after`, `:hover`, animations,
-  background images, `z-index`, rounded corners, shadows, sticky and fixed
+  gradients, `z-index`, rounded corners, shadows, sticky and fixed
   positioning (fixed elements scroll with the page), cascade layer order.
 
 ## Limitations
 
-- No cookies, cache, downloads or file uploads.
+- No cookies, downloads or file uploads.
 - Right-to-left text is drawn left to right, and Arabic letters are not joined.
 - Host names must be ASCII. Pages must be UTF-8 or windows-1252.
 - Pages cannot be scrolled sideways, so `white-space: pre` wraps.

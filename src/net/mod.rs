@@ -6,7 +6,10 @@ mod hpack_tables;
 mod http1;
 mod http2;
 mod inflate;
+mod queue;
 mod stream;
+
+pub use queue::Cancel;
 
 use crate::url::Url;
 use rustls::ClientConfig;
@@ -54,17 +57,33 @@ fn protocol_error(message: &str) -> Error {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub url: Url,
+    pub kind: Kind,
     /// A URL-encoded form. Requests with a body are POSTs, all others GETs.
     pub body: Option<String>,
 }
 
+/// What the response is for. Servers can choose a format by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    Page,
+    Style,
+    Image,
+}
+
 impl Request {
     pub fn get(url: Url) -> Request {
-        Request { url, body: None }
+        Request { url, kind: Kind::Page, body: None }
     }
 
     fn method(&self) -> &'static str {
         if self.body.is_some() { "POST" } else { "GET" }
+    }
+}
+
+impl AsRef<Request> for Request {
+    fn as_ref(&self) -> &Request {
+        self
     }
 }
 
@@ -87,9 +106,14 @@ fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
 
 /// The headers that are the same in every HTTP version.
 fn request_headers(request: &Request) -> Vec<(&'static str, String)> {
+    let accept = match request.kind {
+        Kind::Page => "text/html,text/*;q=0.9,*/*;q=0.1",
+        Kind::Style => "text/css,*/*;q=0.1",
+        Kind::Image => "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,image/*;q=0.5",
+    };
     let mut headers = vec![
         ("user-agent", USER_AGENT.to_string()),
-        ("accept", "text/html,text/*;q=0.9,*/*;q=0.1".into()),
+        ("accept", accept.into()),
         ("accept-encoding", "gzip".into()),
         ("accept-language", "en".into()),
     ];
@@ -126,12 +150,19 @@ pub struct Client {
     tls: Arc<ClientConfig>,
     /// Idle connections by origin.
     idle: Mutex<HashMap<String, Connection>>,
+    queues: queue::Queues,
 }
 
 impl Default for Client {
     fn default() -> Self {
-        Client { tls: stream::tls_config(), idle: Mutex::default() }
+        Client { tls: stream::tls_config(), idle: Mutex::default(), queues: Default::default() }
     }
+}
+
+/// What to do after a response.
+enum Next {
+    Redirect(Request),
+    Done(Url, Response),
 }
 
 impl Client {
@@ -139,46 +170,22 @@ impl Client {
     /// one that produced the response.
     pub fn fetch(&self, mut request: Request) -> Result<(Url, Response), Error> {
         for _ in 0..=MAX_REDIRECTS {
-            if !request.url.is_http() {
-                return Err(Error::Protocol(format!("cannot open {}: links", request.url.scheme)));
+            check_scheme(&request)?;
+            let response = self.exchange(&request)?;
+            match next_step(request, response)? {
+                Next::Redirect(next) => request = next,
+                Next::Done(url, response) => return Ok((url, response)),
             }
-            let mut response = self.exchange(&request)?;
-            // RFC 9110 section 15.4.
-            let location = response.header("location");
-            if let (301 | 302 | 303 | 307 | 308, Some(location)) = (response.status, location) {
-                let mut url = request.url.join(location).map_err(Error::Protocol)?;
-                if url.fragment.is_none() {
-                    url.fragment = request.url.fragment.take();
-                }
-                if response.status < 307 {
-                    request.body = None;
-                }
-                request.url = url;
-                continue;
-            }
-            let encoding = response.header("content-encoding").unwrap_or("identity").to_ascii_lowercase();
-            match encoding.as_str() {
-                "identity" => {}
-                _ if response.body.is_empty() => {}
-                "gzip" | "x-gzip" => {
-                    response.body =
-                        inflate::gunzip(&response.body, MAX_BODY).ok_or_else(|| protocol_error("damaged gzip data"))?;
-                }
-                other => return Err(Error::Protocol(format!("unsupported content-encoding: {other}"))),
-            }
-            return Ok((request.url, response));
         }
         Err(protocol_error("too many redirects"))
     }
 
     /// Sends one request, preferring an idle connection to the same origin.
     fn exchange(&self, request: &Request) -> Result<Response, Error> {
-        let url = &request.url;
-        let origin = format!("{}://{}", url.scheme, url.authority());
-        let idle = self.idle.lock().unwrap().remove(&origin);
+        let origin = origin(&request.url);
         // The server may have closed an idle connection at any time. Repeating a
         // GET is harmless, but a POST must not risk being sent twice.
-        if let Some(mut connection) = idle.filter(|_| request.body.is_none()) {
+        if let Some(mut connection) = self.take_idle(&origin).filter(|_| request.body.is_none()) {
             match connection.send(request) {
                 Err(Error::Io(_) | Error::Unprocessed) => {}
                 result => {
@@ -188,10 +195,7 @@ impl Client {
             }
         }
         for retry in [true, false] {
-            let mut connection = match Stream::connect(url, &self.tls)? {
-                (stream, true) => Connection::Http2(Box::new(http2::Connection::new(stream)?)),
-                (stream, false) => Connection::Http1(http1::Connection::new(stream)),
-            };
+            let mut connection = self.connect(&request.url)?;
             let result = connection.send(request);
             if retry && matches!(result, Err(Error::Unprocessed)) {
                 continue;
@@ -200,6 +204,17 @@ impl Client {
             return result;
         }
         unreachable!("the last attempt always returns")
+    }
+
+    fn connect(&self, url: &Url) -> Result<Connection, Error> {
+        Ok(match Stream::connect(url, &self.tls)? {
+            (stream, true) => Connection::Http2(Box::new(http2::Connection::new(stream)?)),
+            (stream, false) => Connection::Http1(http1::Connection::new(stream)),
+        })
+    }
+
+    fn take_idle(&self, origin: &str) -> Option<Connection> {
+        self.idle.lock().unwrap().remove(origin)
     }
 
     fn keep(&self, origin: String, connection: Connection) {
@@ -211,6 +226,44 @@ impl Client {
             idle.insert(origin, connection);
         }
     }
+}
+
+/// Requests to the same origin can share a connection.
+fn origin(url: &Url) -> String {
+    format!("{}://{}", url.scheme, url.authority())
+}
+
+fn check_scheme(request: &Request) -> Result<(), Error> {
+    match request.url.is_http() {
+        true => Ok(()),
+        false => Err(Error::Protocol(format!("cannot open {}: links", request.url.scheme))),
+    }
+}
+
+fn next_step(mut request: Request, mut response: Response) -> Result<Next, Error> {
+    // RFC 9110 section 15.4.
+    let location = response.header("location");
+    if let (301 | 302 | 303 | 307 | 308, Some(location)) = (response.status, location) {
+        let mut url = request.url.join(location).map_err(Error::Protocol)?;
+        if url.fragment.is_none() {
+            url.fragment = request.url.fragment.take();
+        }
+        if response.status < 307 {
+            request.body = None;
+        }
+        return Ok(Next::Redirect(Request { url, ..request }));
+    }
+    let encoding = response.header("content-encoding").unwrap_or("identity").to_ascii_lowercase();
+    match encoding.as_str() {
+        "identity" => {}
+        _ if response.body.is_empty() => {}
+        "gzip" | "x-gzip" => {
+            response.body =
+                inflate::gunzip(&response.body, MAX_BODY).ok_or_else(|| protocol_error("damaged gzip data"))?;
+        }
+        other => return Err(Error::Protocol(format!("unsupported content-encoding: {other}"))),
+    }
+    Ok(Next::Done(request.url, response))
 }
 
 #[cfg(test)]

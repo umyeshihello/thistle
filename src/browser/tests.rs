@@ -1,4 +1,5 @@
 use super::*;
+use crate::image::Image;
 use crate::layout::Item;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -6,15 +7,21 @@ use std::rc::Rc;
 struct Test {
     browser: Browser,
     requests: Rc<RefCell<Vec<(u64, Request)>>>,
+    /// Tasks for images.
+    tasks: Rc<RefCell<Vec<(u64, Cancel, Task)>>>,
 }
 
 impl Test {
     fn new() -> Test {
         let requests = Rc::new(RefCell::new(Vec::new()));
-        let log = requests.clone();
-        let mut browser = Browser::new(move |id, request| log.borrow_mut().push((id, request)));
+        let tasks = Rc::new(RefCell::new(Vec::new()));
+        let (log, task_log) = (requests.clone(), tasks.clone());
+        let mut browser = Browser::new(move |id, cancel, task| match task {
+            Task::Page(request) => log.borrow_mut().push((id, request)),
+            task => task_log.borrow_mut().push((id, cancel, task)),
+        });
         browser.resize(400, 300, 1.0);
-        Test { browser, requests }
+        Test { browser, requests, tasks }
     }
 
     /// Answers the last request.
@@ -232,4 +239,116 @@ fn opening_details_and_checkbox_styles() {
     t.browser.mouse_moved(0.0, 299.0);
     t.click_on("id", "c");
     assert!(shown(&t, "p") && !shown(&t, "q"));
+}
+
+impl Test {
+    /// Does what the browser asked for, with SVG files of 20 * 100 pixels.
+    /// Returns what it was.
+    fn work(&mut self) -> Vec<String> {
+        let tasks = std::mem::take(&mut *self.tasks.borrow_mut());
+        let mut log = Vec::new();
+        for (id, cancel, task) in tasks {
+            assert!(!cancel.is_cancelled());
+            let event = match task {
+                Task::Image(image, request) => {
+                    log.push(format!("load {}", request.url.path));
+                    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='100'/>";
+                    let is_there = !request.url.path.contains("missing");
+                    Event::Image(image, is_there.then(|| Image::new(svg[..].into()).unwrap()))
+                }
+                Task::Decode(image, file, size) => {
+                    log.push(format!("decode {}x{}", size.0, size.1));
+                    Event::Bitmap(image, size, file.decode(size))
+                }
+                Task::Page(_) => unreachable!(),
+            };
+            self.browser.handle(id, event);
+        }
+        log
+    }
+
+    /// Lets the time pass that is left between two layouts.
+    fn wait(&mut self) {
+        if let Some(due) = self.browser.wake_at() {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            self.browser.tick();
+        }
+    }
+
+    fn top_of(&self, id: &str) -> f32 {
+        let page = &self.browser.page;
+        page.current_layout().unwrap().anchor(&page.doc, id).unwrap() - page.scroll
+    }
+}
+
+#[test]
+fn images_load_when_they_come_close() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    let space = "<div style=height:5000px></div>";
+    t.respond(&format!(
+        "<img src=near width=40 height=200><img src=near width=20 height=100>{space}<img src=far width=9 height=9>
+         <img src=unsized><img src=lazy loading=lazy>"
+    ));
+    assert_eq!(t.work(), ["load /near", "load /unsized"]);
+    assert_eq!(t.work(), ["decode 40x200"], "once, at the largest size");
+    t.wait();
+    assert_eq!(t.work(), Vec::<String>::new());
+    t.browser.scroll_by(1e9);
+    assert_eq!(t.work(), ["load /far", "decode 20x100", "load /lazy"]);
+    let bitmaps = (0..4).filter(|i| t.browser.page.images.bitmap(*i).is_some()).count();
+    assert_eq!(bitmaps, 1, "the one that is far away is gone");
+}
+
+#[test]
+fn arriving_images_do_not_move_the_page() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    t.respond(&format!(
+        "<img src=a><br><img src=missing alt=gone><p>x{}<p id=p>text{}",
+        "<br>".repeat(20),
+        "<br>".repeat(50)
+    ));
+    let y = t.top_of("p");
+    t.browser.scroll_by(y);
+    let before = (t.top_of("p"), t.browser.page.scroll);
+    assert_eq!(t.work(), ["load /a", "load /missing"]);
+    t.wait();
+    assert!((t.top_of("p") - before.0).abs() < 1.0, "only whole pixels");
+    assert!(t.browser.page.scroll > before.1 + 70.0, "the image takes space above");
+    let page = &t.browser.page;
+    let has_text = |i: &Item| page.doc.tag(i.node) == "img" && matches!(i.kind, ItemKind::Text { .. });
+    assert!(page.current_layout().unwrap().items.iter().any(has_text), "the description of the missing image");
+}
+
+#[test]
+fn images_and_history() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    t.respond("<img src=a>");
+    t.work();
+    t.wait();
+    t.work();
+    assert!(t.browser.page.images.bitmap(0).is_some());
+    t.browser.open("b.example");
+    t.respond("<img src=b>");
+    let stale = t.tasks.borrow_mut().pop().unwrap();
+    t.browser.key(Key::Back);
+    assert!(stale.1.is_cancelled());
+    t.browser.handle(stale.0, Event::Image(0, None));
+    assert!(t.browser.page.images.bitmap(0).is_none(), "dropped while it was not shown");
+    assert_eq!(t.work(), ["load /a"], "not affected by results for the other page");
+    assert_eq!(t.work(), ["decode 20x100"]);
+}
+
+#[test]
+fn selections_survive_images() {
+    let mut t = Test::new();
+    t.browser.open("a.example");
+    t.respond("<img src=a><p>some text");
+    t.browser.key(Key::SelectAll);
+    t.work();
+    t.wait();
+    t.browser.key(Key::Copy);
+    assert_eq!(t.browser.copied.as_deref(), Some("some text"));
 }

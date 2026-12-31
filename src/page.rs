@@ -3,9 +3,11 @@
 use crate::dom::{Document, NodeId, ROOT};
 use crate::font::Fonts;
 use crate::html::{decode_bytes, escape, parse};
+use crate::image::Image;
+use crate::images::Images;
 use crate::layout::Layout;
 use crate::net::Response;
-use crate::style::{Sheet, Window};
+use crate::style::{Sheet, Styles, Window, compute};
 use crate::url::{Url, percent_decode};
 
 pub struct Page {
@@ -13,7 +15,9 @@ pub struct Page {
     pub title: String,
     pub doc: Document,
     pub sheets: Vec<Sheet>,
-    /// Created on demand and dropped while the page is not shown.
+    pub images: Images,
+    /// These two are created on demand and dropped while the page is not shown.
+    styles: Option<Styles>,
     layout: Option<Layout>,
     pub scroll: f32,
 }
@@ -23,7 +27,8 @@ impl Page {
     pub fn from_html(url: Url, html: &str) -> Page {
         let doc = parse(html);
         let title = doc.find("title").map(|t| doc.text_content(t)).unwrap_or_default();
-        Page { url, title, doc, sheets: Vec::new(), layout: None, scroll: 0.0 }
+        let images = Images::new(base(&doc, &url));
+        Page { url, title, doc, sheets: Vec::new(), images, styles: None, layout: None, scroll: 0.0 }
     }
 
     pub fn message(url: Url, heading: &str, detail: &str) -> Page {
@@ -41,6 +46,10 @@ impl Page {
         }
         match mime.as_str() {
             "text/html" | "application/xhtml+xml" => Page::from_html(url, &decode_bytes(response.body, &content_type)),
+            _ if mime.starts_with("image/") => match Image::new(response.body.into()) {
+                Some(image) => Page::from_image(url, image),
+                None => Page::message(url, "This type of image cannot be shown", &mime),
+            },
             _ if mime.starts_with("text/") || mime.ends_with("json") || mime.ends_with("xml") => {
                 let text = decode_bytes(response.body, &content_type);
                 Page::from_html(url, &format!("<pre>\n{}</pre>", escape(&text)))
@@ -49,17 +58,41 @@ impl Page {
         }
     }
 
+    fn from_image(url: Url, image: Image) -> Page {
+        let name = url.path.rsplit('/').next().unwrap_or_default();
+        let (name, address) = (escape(&percent_decode(name)), escape(&url.to_string()));
+        let title = format!("{name} ({} × {})", image.width.round(), image.height.round());
+        let html =
+            format!("<title>{title}</title><body style='margin:0'><img src=\"{address}\" style='max-width:100%'>");
+        let mut page = Page::from_html(url.clone(), &html);
+        page.images.add_loaded(url, image);
+        page
+    }
+
     /// Lays the page out unless that has been done already.
     pub fn layout(&mut self, fonts: &mut Fonts, window: Window) -> &Layout {
-        self.layout.get_or_insert_with(|| Layout::new(&self.doc, &self.sheets, fonts, window))
+        let styles = self.styles.get_or_insert_with(|| compute(&self.doc, &self.sheets, window));
+        self.layout.get_or_insert_with(|| Layout::new(&self.doc, styles, fonts, &mut self.images, window))
     }
 
     pub fn current_layout(&self) -> Option<&Layout> {
         self.layout.as_ref()
     }
 
+    /// For when images have changed, which the styles do not depend on.
     pub fn drop_layout(&mut self) {
         self.layout = None;
+    }
+
+    /// For when anything else has changed.
+    pub fn drop_styles(&mut self) {
+        (self.styles, self.layout) = (None, None);
+    }
+
+    /// Frees what is only needed while the page is shown.
+    pub fn sleep(&mut self) {
+        self.drop_styles();
+        self.images.sleep();
     }
 
     /// Resolves a link, taking `<base>` into account.
@@ -68,9 +101,7 @@ impl Page {
     }
 
     pub fn base(&self) -> Url {
-        let bases = self.doc.descendants(ROOT).filter(|n| self.doc.tag(*n) == "base");
-        let href = bases.filter_map(|n| self.doc.attr(n, "href")).next();
-        href.and_then(|href| self.url.join(href).ok()).unwrap_or_else(|| self.url.clone())
+        base(&self.doc, &self.url)
     }
 
     /// The link that a node is part of.
@@ -84,6 +115,13 @@ impl Page {
         let anchor = self.layout.as_ref()?.anchor(&self.doc, &fragment);
         anchor.or((fragment.is_empty() || fragment == "top").then_some(0.0))
     }
+}
+
+/// What addresses in a document are relative to.
+fn base(doc: &Document, url: &Url) -> Url {
+    let bases = doc.descendants(ROOT).filter(|n| doc.tag(*n) == "base");
+    let href = bases.filter_map(|n| doc.attr(n, "href")).next();
+    href.and_then(|href| url.join(href).ok()).unwrap_or_else(|| url.clone())
 }
 
 #[cfg(test)]
@@ -103,5 +141,9 @@ mod tests {
         let text = page("text/plain; charset=utf-8", "<b>\n");
         assert_eq!(text.doc.text_content(ROOT), "<b>");
         assert!(page("image/png", "x").title.contains("cannot be shown"));
+        assert!(page("font/ttf", "x").title.contains("cannot be shown"));
+        let image = page("image/svg+xml", "<svg width='30' height='20'/>");
+        assert_eq!(image.title, "c (30 × 20)");
+        assert!(!image.images.is_new(0));
     }
 }

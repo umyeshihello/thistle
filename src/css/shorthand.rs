@@ -1,9 +1,20 @@
 //! Parsing whole declarations, most of which can set several properties.
 
+use super::background;
 use super::property::{Keyword, Property, Unit, Value};
 use super::tokenizer::{Token, Tokenizer};
 
-type Longhands = Vec<(Property, Value)>;
+pub type Longhands = Vec<(Property, Value)>;
+
+/// Where a background or mask goes.
+pub const PLACEMENT: &[Property] = &[
+    Property::BackgroundX,
+    Property::BackgroundY,
+    Property::BackgroundWidth,
+    Property::BackgroundHeight,
+    Property::BackgroundRepeatX,
+    Property::BackgroundRepeatY,
+];
 
 /// Parses the value of a property or shorthand. `None` means that the
 /// declaration is invalid or not supported, and has to be ignored.
@@ -74,14 +85,35 @@ pub fn longhands(name: &str) -> Option<&'static [Property]> {
         "border-right" | "border-inline-end" => &[BorderRightWidth, BorderRightStyle, BorderRightColor],
         "border-bottom" => &[BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
         "border-left" | "border-inline-start" => &[BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
-        "background" => &[BackgroundColor],
+        "background" => &[
+            BackgroundColor,
+            BackgroundImage,
+            BackgroundX,
+            BackgroundY,
+            BackgroundWidth,
+            BackgroundHeight,
+            BackgroundRepeatX,
+            BackgroundRepeatY,
+        ],
+        "background-position" | "mask-position" | "-webkit-mask-position" => &[BackgroundX, BackgroundY],
+        "background-size" | "mask-size" | "-webkit-mask-size" => &[BackgroundWidth, BackgroundHeight],
+        "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => &[BackgroundRepeatX, BackgroundRepeatY],
         "font" => &[FontStyle, FontWeight, FontSize, LineHeight, FontFamily],
         "flex" => &[FlexGrow, FlexShrink, FlexBasis],
         "flex-flow" => &[FlexDirection, FlexWrap],
         "gap" | "grid-gap" => &[RowGap, ColumnGap],
         "transform" | "-webkit-transform" | "translate" => &[TranslateX, TranslateY],
         "list-style" => &[ListStyle],
-        "mask" | "-webkit-mask" | "-webkit-mask-image" => &[MaskImage],
+        "mask" | "-webkit-mask" => &[
+            MaskImage,
+            BackgroundX,
+            BackgroundY,
+            BackgroundWidth,
+            BackgroundHeight,
+            BackgroundRepeatX,
+            BackgroundRepeatY,
+        ],
+        "-webkit-mask-image" => &[MaskImage],
         "text-decoration-line" => &[TextDecoration],
         "overflow-x" | "overflow-y" => &[Overflow],
         // Logical names, for left-to-right text.
@@ -112,13 +144,15 @@ fn parse_special(name: &str, css: &str, longhands: &[Property]) -> Option<Option
         | "border-left"
         | "border-inline-start"
         | "border-inline-end" => border(css, longhands),
-        "background" => background(css),
-        "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => {
-            // Only whether there is a mask matters.
-            let is_image = |t: Token| matches!(t, Token::Url(_) | Token::Function(_));
-            let keyword = if Tokenizer::new(css).any(is_image) { Keyword::Auto } else { Keyword::None };
-            Some(vec![(Property::MaskImage, Value::Keyword(keyword))])
+        "background" => background::background(css, Property::BackgroundImage),
+        "background-image" => background::image(css, Property::BackgroundImage),
+        "mask" | "-webkit-mask" => background::background(css, Property::MaskImage),
+        "mask-image" | "-webkit-mask-image" => background::image(css, Property::MaskImage),
+        "background-position" | "mask-position" | "-webkit-mask-position" => {
+            background::placement(css, background::position)
         }
+        "background-size" | "mask-size" | "-webkit-mask-size" => background::placement(css, background::size),
+        "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => background::placement(css, background::repeat),
         "font" => font(css),
         "font-family" => Some(vec![(Property::FontFamily, font_family(css)?)]),
         "flex" => flex(css),
@@ -160,29 +194,6 @@ fn each_once(css: &str, properties: &[Property]) -> Option<Longhands> {
 fn border(css: &str, longhands: &[Property]) -> Option<Longhands> {
     let one = each_once(css, &longhands[..3])?;
     Some(longhands.iter().enumerate().map(|(i, p)| (*p, one[i % 3].1.clone())).collect())
-}
-
-/// Only the colour is supported. Images, positions etc. are skipped.
-fn background(css: &str) -> Option<Longhands> {
-    let mut tokens = Tokenizer::new(css);
-    let mut found = Value::Color(crate::canvas::TRANSPARENT);
-    let mut any = false;
-    while let Some(token) = tokens.clone().next_solid() {
-        any = true;
-        let mut attempt = tokens.clone();
-        match Property::BackgroundColor.parse(&mut attempt) {
-            Some(color) => (found, tokens) = (color, attempt),
-            None => {
-                tokens.next_solid();
-                match token {
-                    Token::Bad | Token::Open(_) | Token::Close(_) => return None,
-                    Token::Function(_) => _ = tokens.take_block(')'),
-                    _ => {}
-                }
-            }
-        }
-    }
-    any.then(|| vec![(Property::BackgroundColor, found)])
 }
 
 /// Only the difference between monospaced and other fonts matters.
@@ -393,10 +404,8 @@ mod tests {
             border.contains(&(BorderLeftColor, Value::Color(0xff0000))) && border.contains(&(BorderTopWidth, px(1.0)))
         );
         assert_eq!(parse("border", "0").unwrap()[1], (BorderTopStyle, Value::Keyword(Keyword::Initial)));
-        assert_eq!(
-            parse("background", "url(x.png) no-repeat 0 0 / cover, #fff").unwrap(),
-            [(BackgroundColor, Value::Color(0xffffff))]
-        );
+        let background = parse("background", "url(x.png) no-repeat 0 0 / cover, #fff").unwrap();
+        assert_eq!(background[0], (BackgroundColor, Value::Color(0xffffff)));
         assert_eq!(
             parse("background", "linear-gradient(red, blue)").unwrap()[0].1,
             Value::Color(crate::canvas::TRANSPARENT)

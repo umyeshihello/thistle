@@ -4,6 +4,7 @@
 use crate::canvas::{Color, TRANSPARENT};
 use crate::css::{Keyword, Property, Sum, Unit, Value};
 use crate::font::{ASCENT, DESCENT, Face};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Display {
@@ -80,6 +81,25 @@ pub enum Vertical {
     Bottom,
 }
 
+/// How an image fills its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    Fill,
+    Cover,
+    Contain,
+    /// Like `Contain`, but never larger than the image is by itself.
+    ScaleDown,
+    /// What is `None` follows from the image.
+    Size(Option<Length>, Option<Length>),
+}
+
+/// How a shape inside an SVG image is painted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    None,
+    Color(Color),
+}
+
 /// A length that can depend on the size of the containing block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Length {
@@ -120,6 +140,9 @@ pub struct Style {
     pub visible: bool,
     pub collapse_borders: bool,
     pub border_spacing: f32,
+    /// `None` leaves these to the attributes of the SVG elements.
+    pub fill: Option<Paint>,
+    pub stroke: Option<Paint>,
 
     // Not inherited, but parents affect their children in other ways.
     pub underline: bool,
@@ -134,9 +157,17 @@ pub struct Style {
     pub float: Option<Side>,
     pub clear: (bool, bool),
     pub background: Color,
-    /// Its background is a mask filled with colour, which is how pages draw
-    /// icons. Without images, it would be a filled rectangle.
-    pub masked: bool,
+    /// The address of the background image.
+    pub image: Option<Arc<String>>,
+    /// The background colour only shows where this image is opaque, which is
+    /// how pages draw icons.
+    pub mask: Option<Arc<String>>,
+    // Where the background image or mask goes.
+    pub image_fit: Fit,
+    pub image_position: (Length, Length),
+    pub image_repeat: (bool, bool),
+    /// For `<img>`.
+    pub object_fit: Fit,
     pub width: Option<Length>,
     pub height: Option<Length>,
     pub min_width: Option<Length>,
@@ -181,6 +212,14 @@ pub struct Units {
     pub viewport_height: f32,
 }
 
+impl Units {
+    /// Before the font size of the root element is known.
+    pub fn new(window: super::Window) -> Units {
+        let super::Window { width, height, scale } = window;
+        Units { scale, rem: 16.0 * scale, viewport_width: width, viewport_height: height }
+    }
+}
+
 /// Fonts beyond this would only waste memory.
 const MAX_FONT_SIZE: f32 = 1000.0;
 
@@ -202,6 +241,8 @@ impl Style {
             visible: true,
             collapse_borders: false,
             border_spacing: 0.0,
+            fill: None,
+            stroke: None,
             underline: false,
             strike: false,
             raise: 0.0,
@@ -211,7 +252,12 @@ impl Style {
             float: None,
             clear: (false, false),
             background: TRANSPARENT,
-            masked: false,
+            image: None,
+            mask: None,
+            image_fit: Fit::Size(None, None),
+            image_position: (Length::ZERO, Length::ZERO),
+            image_repeat: (true, true),
+            object_fit: Fit::Fill,
             width: None,
             height: None,
             min_width: None,
@@ -261,6 +307,8 @@ impl Style {
             visible: self.visible,
             collapse_borders: self.collapse_borders,
             border_spacing: self.border_spacing,
+            fill: self.fill,
+            stroke: self.stroke,
             underline: self.underline,
             strike: self.strike,
             raise: if self.display == Display::Inline { self.raise } else { 0.0 },
@@ -366,6 +414,8 @@ impl Style {
         let length = resolve(value, em, units);
         let pixels = length.map_or(0.0, |l| l.pixels);
         let color = if let Value::Color(color) = value { Some(*color) } else { None };
+        let url = if let Value::Url(url) = value { Some(url.clone()) } else { None };
+        let paint = if keyword == Some(K::None) { Paint::None } else { Paint::Color(color.unwrap_or(self.color)) };
         let number = match value {
             Value::Number(n) => Some(*n),
             _ => length.filter(|l| l.fraction != 0.0).map(|l| l.fraction),
@@ -392,7 +442,35 @@ impl Style {
             }
             P::Color => self.color = color.unwrap_or(parent.color),
             P::BackgroundColor => self.background = color.unwrap_or(self.color),
-            P::MaskImage => self.masked = keyword == Some(K::Auto),
+            P::BackgroundImage => self.image = url,
+            P::MaskImage => self.mask = url,
+            P::BackgroundX => self.image_position.0 = length.unwrap_or_default(),
+            P::BackgroundY => self.image_position.1 = length.unwrap_or_default(),
+            P::BackgroundWidth => {
+                self.image_fit = match keyword {
+                    Some(K::Cover) => Fit::Cover,
+                    Some(K::Contain) => Fit::Contain,
+                    _ => Fit::Size(length, None),
+                }
+            }
+            P::BackgroundHeight => {
+                if let Fit::Size(_, height) = &mut self.image_fit {
+                    *height = length;
+                }
+            }
+            P::BackgroundRepeatX => self.image_repeat.0 = keyword == Some(K::Repeat),
+            P::BackgroundRepeatY => self.image_repeat.1 = keyword == Some(K::Repeat),
+            P::ObjectFit => {
+                self.object_fit = match keyword {
+                    Some(K::Contain) => Fit::Contain,
+                    Some(K::Cover) => Fit::Cover,
+                    Some(K::ScaleDown) => Fit::ScaleDown,
+                    Some(K::None) => Fit::Size(None, None),
+                    _ => Fit::Fill,
+                }
+            }
+            P::Fill => self.fill = Some(paint),
+            P::Stroke => self.stroke = Some(paint),
             P::FontSize => {
                 let size = match keyword {
                     None => length.map_or(parent.size, |l| l.of(parent.size)),
@@ -542,7 +620,16 @@ impl Style {
             P::Clear => self.clear = from.clear,
             P::Color => self.color = from.color,
             P::BackgroundColor => self.background = from.background,
-            P::MaskImage => self.masked = from.masked,
+            P::BackgroundImage => self.image = from.image.clone(),
+            P::MaskImage => self.mask = from.mask.clone(),
+            P::BackgroundX => self.image_position.0 = from.image_position.0,
+            P::BackgroundY => self.image_position.1 = from.image_position.1,
+            P::BackgroundWidth | P::BackgroundHeight => self.image_fit = from.image_fit,
+            P::BackgroundRepeatX => self.image_repeat.0 = from.image_repeat.0,
+            P::BackgroundRepeatY => self.image_repeat.1 = from.image_repeat.1,
+            P::ObjectFit => self.object_fit = from.object_fit,
+            P::Fill => self.fill = from.fill,
+            P::Stroke => self.stroke = from.stroke,
             P::FontSize => self.size = from.size,
             P::FontWeight => self.bold = from.bold,
             P::FontStyle => self.italic = from.italic,
@@ -599,7 +686,7 @@ impl Style {
     }
 }
 
-fn resolve(value: &Value, em: f32, units: &Units) -> Option<Length> {
+pub fn resolve(value: &Value, em: f32, units: &Units) -> Option<Length> {
     let sum: Sum = match value {
         Value::Length(n, unit) => {
             let mut sum = [0.0; 6];

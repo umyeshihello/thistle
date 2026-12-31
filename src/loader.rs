@@ -1,14 +1,20 @@
-//! Loads pages together with their style sheets.
+//! Loads pages, their style sheets and their images.
+
+mod cache;
 
 use crate::css::{MediaList, Stylesheet};
 use crate::dom::Document;
 use crate::html::decode_bytes;
-use crate::net::{Client, Request, Response};
+use crate::image::{Bitmap, Image};
+use crate::images::ImageId;
+use crate::net::{Cancel, Client, Kind, Request, Response};
 use crate::page::Page;
+use crate::pool::Pool;
 use crate::style::Sheet;
 use crate::url::Url;
+use cache::{Cache, key, lifetime};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a page waits for its style sheets before it is shown without them.
@@ -16,23 +22,89 @@ const STYLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// How deep style sheets can `@import` each other.
 const MAX_IMPORT_DEPTH: usize = 4;
 const MAX_SHEETS: usize = 64;
-const MAX_CACHED: usize = 32;
-/// Style sheets from one server are split over this many connections.
-const CONNECTIONS_PER_SERVER: usize = 4;
+/// How much memory to use for image files that no page needs right now.
+const IMAGE_CACHE_SIZE: usize = 32 << 20;
+const STYLE_CACHE_SIZE: usize = 32;
+/// How long images are kept if the server does not say. They rarely change.
+const IMAGE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// What a page needs from the outside.
+pub enum Task {
+    Page(Request),
+    Image(ImageId, Request),
+    /// Decodes an image to a size.
+    Decode(ImageId, Image, (u32, u32)),
+}
+
+/// The result of a task. For images, `None` means that they are not usable.
+pub enum Event {
+    Page(Box<Page>),
+    Image(ImageId, Option<Image>),
+    Bitmap(ImageId, (u32, u32), Option<Bitmap>),
+}
 
 /// Can be shared between threads.
-#[derive(Default)]
 pub struct Loader {
-    client: Client,
-    /// Parsed style sheets by URL, and when they expire. The pages of a site
-    /// mostly use the same ones.
-    cache: Mutex<HashMap<String, (Arc<Stylesheet>, Instant)>>,
+    client: Arc<Client>,
+    pool: Arc<Pool>,
+    /// The pages of a site mostly use the same style sheets and icons.
+    styles: Cache<Arc<Stylesheet>>,
+    images: Cache<Image>,
+}
+
+impl Default for Loader {
+    fn default() -> Self {
+        Loader {
+            client: Arc::default(),
+            pool: Arc::default(),
+            styles: Cache::new(STYLE_CACHE_SIZE),
+            images: Cache::new(IMAGE_CACHE_SIZE),
+        }
+    }
 }
 
 /// The style sheets of a page by URL. Those that failed are missing.
 type Loaded = HashMap<String, Arc<Stylesheet>>;
 
 impl Loader {
+    /// Works on a task in the background. `done` is called on another thread,
+    /// or not at all after a cancellation.
+    pub fn start(self: &Arc<Self>, task: Task, cancel: Cancel, done: impl FnOnce(Event) + Send + 'static) {
+        let loader = self.clone();
+        match task {
+            Task::Page(request) => {
+                std::thread::spawn(move || done(Event::Page(Box::new(loader.load(request)))));
+            }
+            Task::Image(id, request) => {
+                if let Some(image) = self.images.get(&request.url) {
+                    done(Event::Image(id, Some(image)));
+                    return;
+                }
+                let url = request.url.clone();
+                self.client.submit(request, cancel, move |result| {
+                    done(Event::Image(id, result.ok().and_then(|(_, response)| loader.receive_image(&url, response))));
+                });
+            }
+            Task::Decode(id, image, size) => self.pool.run(move || {
+                if !cancel.is_cancelled() {
+                    done(Event::Bitmap(id, size, image.decode(size)));
+                }
+            }),
+        }
+    }
+
+    fn receive_image(&self, url: &Url, response: Response) -> Option<Image> {
+        let lifetime = lifetime(&response, IMAGE_LIFETIME);
+        if !(200..300).contains(&response.status) {
+            return None;
+        }
+        let image = Image::new(response.body.into())?;
+        if let Some(lifetime) = lifetime {
+            self.images.insert(url, image.clone(), image.bytes(), lifetime);
+        }
+        Some(image)
+    }
+
     /// Loads a page. Failures become pages that describe them.
     pub fn load(self: &Arc<Self>, request: Request) -> Page {
         let url = request.url.clone();
@@ -53,7 +125,9 @@ impl Loader {
         for source in std::mem::take(&mut doc.style_sources) {
             let media = MediaList::parse(&source.media);
             if !source.is_link {
-                top_level.push((base.clone(), Some(Arc::new(Stylesheet::parse(&source.text))), media));
+                let mut sheet = Stylesheet::parse(&source.text);
+                sheet.resolve_urls(base);
+                top_level.push((base.clone(), Some(Arc::new(sheet)), media));
             } else if let Ok(url) = base.join(&source.text) {
                 top_level.push((url, None, media));
             }
@@ -94,30 +168,28 @@ impl Loader {
     /// Loads style sheets in parallel, until the deadline.
     fn fetch_styles(self: &Arc<Self>, urls: Vec<Url>, deadline: Instant) -> Vec<(Url, Arc<Stylesheet>)> {
         let mut found = Vec::new();
-        let mut servers: HashMap<String, Vec<Url>> = HashMap::new();
-        for url in urls {
-            match self.cached(&url) {
-                Some(sheet) => found.push((url, sheet)),
-                None => servers.entry(url.authority()).or_default().push(url),
-            }
-        }
         let (sender, receiver) = mpsc::channel();
-        for urls in servers.into_values() {
-            // A few are fastest one after the other on a connection that is
-            // already open.
-            let per_connection = urls.len().div_ceil(CONNECTIONS_PER_SERVER).max(3);
-            for urls in urls.chunks(per_connection) {
-                let (loader, sender, urls) = (self.clone(), sender.clone(), urls.to_vec());
-                std::thread::spawn(move || {
-                    for url in urls {
-                        if let Some(sheet) = loader.fetch_style(&url)
-                            && sender.send((url, sheet)).is_err()
-                        {
-                            return; // Too late.
-                        }
-                    }
-                });
+        for url in urls {
+            if let Some(sheet) = self.styles.get(&url) {
+                found.push((url, sheet));
+                continue;
             }
+            let (loader, sender) = (self.clone(), sender.clone());
+            let request = Request { kind: Kind::Style, ..Request::get(url.clone()) };
+            self.client.submit(request, Cancel::default(), move |result| {
+                let Ok((final_url, response)) = result else { return };
+                // The network thread has more to do than parsing.
+                loader.pool.clone().run(move || {
+                    let Some(mut sheet) = parse_style(&response) else { return };
+                    sheet.resolve_urls(&final_url);
+                    let sheet = Arc::new(sheet);
+                    if let Some(lifetime) = lifetime(&response, Duration::ZERO) {
+                        loader.styles.insert(&url, sheet.clone(), 1, lifetime);
+                    }
+                    // Fails if it is too late.
+                    let _ = sender.send((url, sheet));
+                });
+            });
         }
         drop(sender);
         while let Ok(result) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -125,32 +197,6 @@ impl Loader {
         }
         found
     }
-
-    fn fetch_style(&self, url: &Url) -> Option<Arc<Stylesheet>> {
-        let (_, response) = self.client.fetch(Request::get(url.clone())).ok()?;
-        let sheet = Arc::new(parse_style(&response)?);
-        if let Some(lifetime) = lifetime(&response) {
-            let mut cache = self.cache.lock().unwrap();
-            let now = Instant::now();
-            cache.retain(|_, (_, expires)| *expires > now);
-            if cache.len() >= MAX_CACHED
-                && let Some(first) = cache.iter().min_by_key(|(_, (_, expires))| *expires).map(|(url, _)| url.clone())
-            {
-                cache.remove(&first);
-            }
-            cache.insert(key(url), (sheet.clone(), now + lifetime));
-        }
-        Some(sheet)
-    }
-
-    fn cached(&self, url: &Url) -> Option<Arc<Stylesheet>> {
-        let cache = self.cache.lock().unwrap();
-        cache.get(&key(url)).filter(|(_, expires)| *expires > Instant::now()).map(|(sheet, _)| sheet.clone())
-    }
-}
-
-fn key(url: &Url) -> String {
-    Url { fragment: None, ..url.clone() }.to_string()
 }
 
 /// Secure pages must not use insecure style sheets (W3C Mixed Content).
@@ -167,23 +213,6 @@ fn parse_style(response: &Response) -> Option<Stylesheet> {
         return None;
     }
     Some(Stylesheet::parse(&decode_bytes(response.body.clone(), content_type)))
-}
-
-/// How long a response stays fresh (RFC 9111 section 4.2). `None` if it must
-/// not be stored.
-fn lifetime(response: &Response) -> Option<Duration> {
-    let control = response.header("cache-control")?.to_ascii_lowercase();
-    let mut seconds = None;
-    for directive in control.split(',').map(str::trim) {
-        match directive.split_once('=') {
-            Some(("max-age", value)) => seconds = value.trim_matches('"').parse::<u64>().ok(),
-            None if matches!(directive, "no-store" | "no-cache") => return None,
-            _ => {}
-        }
-    }
-    let age = response.header("age").and_then(|a| a.trim().parse().ok()).unwrap_or(0);
-    let left = seconds?.saturating_sub(age).min(365 * 24 * 60 * 60);
-    (left > 0).then(|| Duration::from_secs(left))
 }
 
 fn imports<'a>(base: &'a Url, sheet: &'a Stylesheet) -> impl Iterator<Item = (Url, &'a MediaList)> {
@@ -216,6 +245,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+    use std::sync::Mutex;
 
     /// A server with fixed files that remembers what was requested.
     fn serve(files: &'static [(&'static str, &'static str, &'static str)]) -> (Url, Arc<Mutex<Vec<String>>>) {
@@ -271,18 +301,6 @@ mod tests {
         let mut requests = log.lock().unwrap().clone();
         requests.sort();
         assert_eq!(requests, ["/", "/c.css", "/css/missing.css", "/html"], "a.css is cached");
-    }
-
-    #[test]
-    fn lifetimes() {
-        let of = |headers: &[(&str, &str)]| {
-            let headers = headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
-            lifetime(&Response { status: 200, headers, body: Vec::new() }).map(|d| d.as_secs())
-        };
-        assert_eq!(of(&[("cache-control", "public, max-age=300"), ("age", "100")]), Some(200));
-        assert_eq!(of(&[("cache-control", "max-age=300, No-Store")]), None);
-        assert_eq!(of(&[("cache-control", "max-age=5"), ("age", "100")]), None);
-        assert_eq!(of(&[]), None);
     }
 
     #[test]

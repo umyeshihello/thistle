@@ -6,7 +6,10 @@ use crate::dom::{Document, NodeId};
 
 pub fn declarations(doc: &Document, id: NodeId) -> Vec<Declaration> {
     let tag = doc.tag(id);
-    if !matches!(tag, "table" | "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" | "body" | "font" | "hr") {
+    if !matches!(
+        tag,
+        "table" | "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" | "body" | "font" | "hr" | "img" | "svg"
+    ) {
         return Vec::new();
     }
     let mut css = String::new();
@@ -20,7 +23,7 @@ pub fn declarations(doc: &Document, id: NodeId) -> Vec<Declaration> {
     if tag != "font" {
         add("background-color", attr("bgcolor").unwrap_or_default());
     }
-    if matches!(tag, "table" | "td" | "th" | "hr") {
+    if matches!(tag, "table" | "td" | "th" | "hr" | "img" | "svg") {
         add("width", &dimension(attr("width")));
     }
     match tag {
@@ -28,6 +31,18 @@ pub fn declarations(doc: &Document, id: NodeId) -> Vec<Declaration> {
         "td" | "th" => {
             let table = doc.ancestors(id).find(|n| doc.tag(*n) == "table");
             add("padding", &dimension(table.and_then(|t| doc.attr(t, "cellpadding"))));
+        }
+        "img" | "svg" => {
+            add("height", &dimension(attr("height")));
+            let border = dimension(attr("border"));
+            if tag == "img" && !border.is_empty() {
+                add("border", &format!("{border} solid"));
+            }
+            if let Some(side) =
+                attr("align").filter(|a| a.eq_ignore_ascii_case("left") || a.eq_ignore_ascii_case("right"))
+            {
+                add("float", side);
+            }
         }
         "body" => add("color", attr("text").unwrap_or_default()),
         "font" => {

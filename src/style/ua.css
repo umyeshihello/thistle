@@ -4,7 +4,7 @@ html, body, address, article, aside, blockquote, center, dd, details, dialog, di
 figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup, p,
 plaintext, pre, search, section, ul, xmp { display: block }
 
-head, title, meta, link, base, template, datalist, iframe, svg, math, audio, video, canvas, object, area, param, rp,
+head, title, meta, link, base, template, datalist, iframe, math, audio, video, canvas, object, area, param, rp,
 source, track, noembed, noframes, col, colgroup, dialog:not([open]),
 details:not([open]) > :not(summary), input[type=hidden i], [hidden] { display: none }
 

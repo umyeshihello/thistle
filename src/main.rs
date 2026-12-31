@@ -5,17 +5,16 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 use thistle::browser::{Browser, Key, Pointer};
-use thistle::loader::Loader;
-use thistle::page::Page;
+use thistle::loader::{Event, Loader};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-/// A page that has finished loading in the background.
-struct Loaded(u64, Page);
+/// Something that has finished in the background.
+struct Done(u64, Event);
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
 
@@ -30,15 +29,13 @@ struct App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let event_loop = EventLoop::<Loaded>::with_user_event().build()?;
+    let event_loop = EventLoop::<Done>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let loader = Arc::new(Loader::default());
-    let mut browser = Browser::new(move |id, request| {
-        let (proxy, loader) = (proxy.clone(), loader.clone());
-        std::thread::spawn(move || {
-            // Sending fails only when the window has been closed.
-            let _ = proxy.send_event(Loaded(id, loader.load(request)));
-        });
+    let mut browser = Browser::new(move |id, cancel, task| {
+        let proxy = proxy.clone();
+        // Sending fails only when the window has been closed.
+        loader.start(task, cancel, move |event| _ = proxy.send_event(Done(id, event)));
     });
     if let Some(url) = std::env::args().nth(1) {
         browser.open(&url);
@@ -144,7 +141,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler<Loaded> for App {
+impl ApplicationHandler<Done> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -158,9 +155,20 @@ impl ApplicationHandler<Loaded> for App {
         self.window = Some((window, surface));
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, Loaded(id, page): Loaded) {
-        self.browser.loaded(id, page);
+    fn user_event(&mut self, _: &ActiveEventLoop, Done(id, event): Done) {
+        self.browser.handle(id, event);
         self.update();
+    }
+
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            self.browser.tick();
+            self.update();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(self.browser.wake_at().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {

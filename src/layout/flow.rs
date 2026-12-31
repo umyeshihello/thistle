@@ -5,7 +5,7 @@ use crate::canvas::{Color, Rect, TRANSPARENT};
 use crate::dom::{NodeId, Span};
 use crate::font::{ASCENT, DESCENT, Face};
 use crate::form::{self, Control};
-use crate::style::{Align, Display, Marker, Position, Side, Style};
+use crate::style::{Align, Display, Marker, Position, Side, Style, Vertical};
 
 /// A piece of a line that is never broken up.
 struct Fragment {
@@ -262,6 +262,10 @@ impl Layouter<'_> {
     }
 
     fn inline(&mut self, flow: &mut Flow, id: NodeId, style: &Style) {
+        if self.image(id).is_some() {
+            self.inline_block(flow, id, style);
+            return;
+        }
         if self.replaced(flow, id) {
             return;
         }
@@ -301,8 +305,8 @@ impl Layouter<'_> {
             }
             "wbr" => flow.can_break = true,
             "img" => {
-                // Without images, their descriptions have to do. Links around
-                // an image need something to click on in any case.
+                // An image that failed to load. Links around it need something
+                // to click on in any case.
                 match self.doc.attr_span(id, "alt") {
                     Some(alt) if !self.doc.str(alt).trim().is_empty() => self.words(flow, id, alt, style),
                     _ if self.doc.ancestors(id).any(|a| self.doc.tag(a) == "a") => {
@@ -458,9 +462,9 @@ impl Layouter<'_> {
         let margins = margin(1) + margin(3);
         let width = match style.width {
             Some(width) => style.outer_width(width, container),
-            None => self.shrink_to_fit(id, container - margins),
+            None => self.auto_width(id, style, container - margins, container),
         };
-        let width = style.clamp_width(width, container);
+        let width = self.clamp_width(id, style, width, container);
         let from = self.mark();
         self.baseline = None;
         let height = self.place_box(id, style, (margin(3), 0.0), width, container);
@@ -469,7 +473,14 @@ impl Layouter<'_> {
         // The baseline is that of the last line, or the bottom without one.
         let baseline = self.baseline.take().filter(|_| !style.clip).unwrap_or(height);
         let extent = (baseline + margin(0), height - baseline + margin(2));
-        let fragment = Fragment::new(id, Content::Box { items, from, to }, width + margins, extent, style);
+        let raise = match style.vertical {
+            Vertical::Top => style.raise,
+            // The middle goes to that of lowercase letters.
+            Vertical::Middle => (extent.1 - extent.0) / 2.0 + 0.25 * style.size,
+            Vertical::Bottom => extent.1 - DESCENT * style.size,
+        };
+        let content = Content::Box { items, from, to };
+        let fragment = Fragment::new(id, content, width + margins, extent, &Style { raise, ..style.clone() });
         flow.can_break |= style.wrap && !flow.is_line_empty();
         self.place(flow, fragment, style);
         flow.can_break = style.wrap;

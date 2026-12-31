@@ -15,7 +15,7 @@ pub enum Face {
     Mono,
 }
 
-static BUNDLED: [&[u8]; 4] = [
+pub static BUNDLED: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/DejaVuSans.ttf"),
     include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf"),
     include_bytes!("../assets/fonts/DejaVuSans-Oblique.ttf"),

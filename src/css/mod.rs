@@ -1,5 +1,6 @@
 //! Parsing CSS. What the rules mean for an element is decided in `style`.
 
+mod background;
 mod calc;
 mod color;
 mod index;

@@ -60,7 +60,15 @@ impl Layouter<'_> {
                 let width = self.control_size(id, control, style, None).0;
                 Extent { min: width, max: width }
             }
-            None => self.box_extent(id, style),
+            None => match self.image(id) {
+                Some(image) => {
+                    let width = self.image_size(style, &image, None).0 + style.frame_width(0.0);
+                    // "max-width: 100%" lets images shrink along with the page.
+                    let is_flexible = [style.width, style.max_width].iter().flatten().any(|w| w.fraction != 0.0);
+                    Extent { min: if is_flexible { 0.0 } else { width }, max: width }
+                }
+                None => self.box_extent(id, style),
+            },
         };
         self.extents.insert(id, extent);
         extent
@@ -87,7 +95,11 @@ impl Layouter<'_> {
 
     /// The least width of the contents, whatever the style sheet says.
     pub(super) fn content_min(&mut self, id: NodeId, style: &Style) -> f32 {
-        if form::control(self.doc, id).is_some() { self.extent(id).min } else { self.content_extent(id, style).min }
+        if form::control(self.doc, id).is_some() || self.image(id).is_some() {
+            self.extent(id).min
+        } else {
+            self.content_extent(id, style).min
+        }
     }
 
     fn content_extent(&mut self, id: NodeId, style: &Style) -> Extent {
@@ -140,11 +152,12 @@ impl Layouter<'_> {
             measure.add_block(extent);
             return;
         }
+        let is_image = self.image(id).is_some();
         match doc.tag(id) {
             "br" => measure.end_line(),
             "wbr" => measure.allow_break(),
-            "img" => self.measure_text(doc.attr(id, "alt").unwrap_or("[image]"), style, measure),
-            _ if style.display == Display::Inline => {
+            "img" if !is_image => self.measure_text(doc.attr(id, "alt").unwrap_or("[image]"), style, measure),
+            _ if style.display == Display::Inline && !is_image => {
                 let side = |side: usize| style.margin[side].map_or(0.0, |m| m.pixels) + style.frame(side, 0.0);
                 let lead = side(1) + side(3);
                 measure.add(Extent { min: lead, max: lead });

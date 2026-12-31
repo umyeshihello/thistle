@@ -3,12 +3,16 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use thistle::canvas::Canvas;
 use thistle::css::Stylesheet;
 use thistle::font::Fonts;
 use thistle::html::parse;
-use thistle::layout::Layout;
+use thistle::image::Bitmap;
+use thistle::images::Images;
+use thistle::layout::{ItemKind, Layout};
 use thistle::selection::Selection;
-use thistle::style::{Sheet, Window};
+use thistle::style::{Sheet, Window, compute};
+use thistle::url::Url;
 
 /// A small generator (xorshift), so that failures can be repeated.
 struct Random(u64);
@@ -28,7 +32,8 @@ impl Random {
 
 const TAGS: &[&str] = &[
     "div", "p", "b", "a", "span", "ul", "li", "table", "tr", "td", "tbody", "caption", "form", "input", "button", "br",
-    "img", "h1", "i", "select", "option", "textarea", "pre", "center", "svg", "style", "title", "template", "col",
+    "img", "h1", "i", "select", "option", "textarea", "pre", "center", "svg", "style", "title", "template", "picture",
+    "source", "path", "use", "col",
 ];
 const ATTRS: &[&str] = &[
     "class=a",
@@ -47,6 +52,12 @@ const ATTRS: &[&str] = &[
     "alt='some words'",
     "style='float:left;width:30px'",
     "border=1",
+    "src=x",
+    "src=\"data:,<svg width='9' height='5'/>\"",
+    "srcset='a 1x, b 200w'",
+    "sizes='('",
+    "viewBox='0 0 3 1'",
+    "height=30",
     "'",
     "=",
     "style=\"position:absolute;top:50%\"",
@@ -95,9 +106,20 @@ const PROPERTIES: &[&str] = &[
     "list-style",
     "visibility",
     "transform",
+    "background-image",
+    "background-size",
+    "background-position",
+    "mask-image",
+    "object-fit",
+    "fill",
 ];
 const VALUES: &[&str] = &[
     "none",
+    "url(x)",
+    "cover",
+    "contain",
+    "right 5px bottom 10%",
+    "url(x) center/cover no-repeat red",
     "block",
     "inline",
     "inline-block",
@@ -216,6 +238,9 @@ fn random_css(random: &mut Random) -> String {
 #[test]
 fn random_pages() {
     let mut fonts = Fonts::default();
+    let mut pixels = vec![0; 200 * 100];
+    let mut canvas = Canvas::new(&mut pixels, 200);
+    let bitmap = Bitmap { width: 3, height: 2, is_opaque: false, pixels: vec![0x8080_8080; 6] };
     for seed in 1..=4000 {
         let mut random = Random(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed));
         let (html, css) = (random_html(&mut random), random_css(&mut random));
@@ -225,7 +250,14 @@ fn random_pages() {
             let doc = parse(&html);
             let sheets = [Sheet { rules: Arc::new(Stylesheet::parse(&css)), media: Vec::new() }];
             let window = Window { width, height: 300.0, scale: 1.5 };
-            let layout = Layout::new(&doc, &sheets, &mut fonts, window);
+            let mut images = Images::new(Url::parse("http://a/").unwrap());
+            let layout = Layout::new(&doc, &compute(&doc, &sheets, window), &mut fonts, &mut images, window);
+            for item in &layout.items {
+                if let ItemKind::Image(index) = item.kind {
+                    let tile = layout.images[index as usize].tile(item.rect, (30.0, 20.0));
+                    canvas.image(&bitmap, tile, (true, true), None);
+                }
+            }
             assert!(layout.height.is_finite());
             assert!(layout.items.iter().all(|i| i.rect.x.is_finite() && i.rect.y.is_finite() && i.rect.w.is_finite()));
             if let Some(selection) = Selection::all(&layout) {

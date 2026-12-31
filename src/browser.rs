@@ -2,6 +2,7 @@
 //! It knows nothing about the windowing system, so tests can drive it.
 
 mod draw;
+mod images;
 
 use crate::canvas::Rect;
 use crate::dom::NodeId;
@@ -10,7 +11,8 @@ use crate::field::Field;
 use crate::font::Fonts;
 use crate::form::{self, Control};
 use crate::layout::ItemKind;
-use crate::net::Request;
+use crate::loader::{Event, Task};
+use crate::net::{Cancel, Request};
 use crate::page::Page;
 use crate::selection::{Position, Selection};
 use crate::style::Window;
@@ -20,6 +22,8 @@ use std::time::{Duration, Instant};
 const START_PAGE: &str = "<title>New tab</title><h1>Thistle</h1>
     <p>Type an address above, or try <a href=\"https://www.wikipedia.com/\">Wikipedia</a>.";
 const MAX_HISTORY: usize = 10;
+/// The least time between two layouts because of images that have arrived.
+const RELAYOUT_INTERVAL: Duration = Duration::from_millis(150);
 
 // Sizes in unscaled pixels.
 const TOOLBAR: f32 = 40.0;
@@ -128,8 +132,16 @@ pub struct Browser {
     focus: Focus,
     loading: Option<Loading>,
     last_id: u64,
-    /// Starts loading in the background; `loaded` must be called with the id.
-    load: Box<dyn Fn(u64, Request)>,
+    /// Counts the pages that were shown, to tell their images apart.
+    visit: u64,
+    /// For the background work of the current page.
+    cancel: Cancel,
+    /// Starts a task in the background; `handle` must be called with the same
+    /// number and the result.
+    start: Box<dyn Fn(u64, Cancel, Task)>,
+    last_relayout: Instant,
+    /// When the next layout is going to happen, if one is needed.
+    relayout_due: Option<Instant>,
     width: usize,
     height: usize,
     scale: f32,
@@ -148,7 +160,7 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn new(load: impl Fn(u64, Request) + 'static) -> Browser {
+    pub fn new(start: impl Fn(u64, Cancel, Task) + 'static) -> Browser {
         let url = Url::parse("about:start").expect("valid URL");
         Browser {
             fonts: Fonts::default(),
@@ -158,7 +170,11 @@ impl Browser {
             focus: Focus::Page,
             loading: None,
             last_id: 0,
-            load: Box::new(load),
+            visit: 0,
+            cancel: Cancel::default(),
+            start: Box::new(start),
+            last_relayout: Instant::now(),
+            relayout_due: None,
             width: 800,
             height: 600,
             scale: 1.0,
@@ -234,25 +250,53 @@ impl Browser {
         }
         self.last_id += 1;
         self.loading = Some(Loading { id: self.last_id, url, navigation });
-        (self.load)(self.last_id, request);
+        (self.start)(self.last_id, Cancel::default(), Task::Page(request));
+    }
+
+    /// Takes in the result of a task.
+    pub fn handle(&mut self, id: u64, event: Event) {
+        let needs_layout = match event {
+            Event::Page(page) => return self.loaded(id, *page),
+            // Of a page that is not shown any more.
+            _ if id != self.visit => return,
+            Event::Image(image, file) => {
+                let needs_layout = self.page.images.loaded(image, file);
+                if !needs_layout {
+                    self.update_images();
+                }
+                needs_layout
+            }
+            Event::Bitmap(image, size, bitmap) => {
+                self.needs_redraw = true;
+                self.page.images.decoded(image, size, bitmap)
+            }
+        };
+        if needs_layout {
+            self.schedule_relayout();
+        }
     }
 
     /// Shows a page that has arrived, unless the user has moved on since.
     pub fn loaded(&mut self, id: u64, page: Page) {
         let Some(loading) = self.loading.take_if(|l| l.id == id) else { return };
         let mut old = std::mem::replace(&mut self.page, page);
+        old.sleep();
         self.page_changed();
         if loading.navigation == Navigation::Reload {
             self.page.scroll = old.scroll;
             self.scroll_by(0.0);
         } else {
-            old.drop_layout();
             self.remember(Entry::Page(old));
             self.scroll_to_fragment();
         }
     }
 
     fn page_changed(&mut self) {
+        self.cancel.cancel();
+        self.cancel = Cancel::default();
+        self.visit += 1;
+        // The page before this one has just been dropped or put to sleep.
+        std::thread::spawn(crate::memory::give_back);
         self.drag = Drag::Nothing;
         self.last_press = None;
         // Someone typing an address is not done with it yet.
@@ -287,7 +331,7 @@ impl Browser {
             }
             Entry::Page(page) => {
                 let mut old = std::mem::replace(&mut self.page, page);
-                old.drop_layout();
+                old.sleep();
                 to.push(Entry::Page(old));
                 self.page_changed();
             }
@@ -317,7 +361,7 @@ impl Browser {
             let progress = self.page.scroll / self.content_height().max(1.0);
             (self.width, self.height, self.scale) = (width, height, scale);
             // Styles can depend on the height of the window too.
-            self.page.drop_layout();
+            self.page.drop_styles();
             self.relayout();
             self.page.scroll = progress * self.content_height();
             self.scroll_by(0.0);
@@ -326,7 +370,7 @@ impl Browser {
 
     /// Applies the style sheets again after the document has changed.
     fn restyle(&mut self) {
-        self.page.drop_layout();
+        self.page.drop_styles();
         self.relayout();
     }
 
@@ -334,6 +378,7 @@ impl Browser {
         let width = self.width as f32 - SCROLLBAR * self.scale;
         let window = Window { width: width.max(1.0), height: self.view().h, scale: self.scale };
         self.page.layout(&mut self.fonts, window);
+        (self.last_relayout, self.relayout_due) = (Instant::now(), None);
         self.selection = None;
         self.scroll_by(0.0);
     }
@@ -367,6 +412,7 @@ impl Browser {
         let max = (self.content_height() - self.view().h).max(0.0);
         self.page.scroll = (self.page.scroll + distance).clamp(0.0, max).round();
         self.update_hover();
+        self.update_images();
         self.needs_redraw = true;
     }
 

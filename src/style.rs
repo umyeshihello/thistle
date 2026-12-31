@@ -11,7 +11,9 @@ use crate::css::{
 };
 use crate::dom::{Document, NodeId, ROOT};
 use computed::Units;
-pub use computed::{Align, Display, Distribute, Length, LineHeight, Marker, Position, Side, Style, Vertical};
+pub use computed::{
+    Align, Display, Distribute, Fit, Length, LineHeight, Marker, Paint, Position, Side, Style, Vertical,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -36,11 +38,24 @@ pub struct Window {
     pub scale: f32,
 }
 
+impl Window {
+    pub fn viewport(self) -> Viewport {
+        Viewport { width: self.width / self.scale, height: self.height / self.scale }
+    }
+}
+
 /// The styles of all elements in a document. Equal ones are stored once.
 pub struct Styles {
     /// Index into `unique` for each node.
     by_node: Vec<u32>,
     unique: Vec<Style>,
+}
+
+/// A length outside of a style sheet, in device pixels.
+pub fn length(css: &str, window: Window) -> Option<f32> {
+    let values = parse_value("width", css)?;
+    let units = Units::new(window);
+    computed::resolve(&values.first()?.1, units.rem, &units).map(|length| length.of(window.width))
 }
 
 impl Styles {
@@ -51,9 +66,8 @@ impl Styles {
 
 pub fn compute(doc: &Document, sheets: &[Sheet], window: Window) -> Styles {
     let root = Style::root(16.0 * window.scale);
-    let units =
-        Units { scale: window.scale, rem: root.size, viewport_width: window.width, viewport_height: window.height };
-    let viewport = Viewport { width: window.width / window.scale, height: window.height / window.scale };
+    let units = Units::new(window);
+    let viewport = window.viewport();
     let mut rules = Vec::new();
     add_rules(&mut rules, &DEFAULTS, viewport);
     let default_count = rules.len() as u32;

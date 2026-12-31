@@ -162,7 +162,7 @@ pub fn submit(doc: &Document, page: &Url, id: NodeId) -> Option<Request> {
     let mut url = page.join(setting("formaction", "action").unwrap_or_default()).ok()?;
     url.fragment = None;
     if setting("formmethod", "method").is_some_and(|m| m.eq_ignore_ascii_case("post")) {
-        return Some(Request { url, body: Some(data) });
+        return Some(Request { body: Some(data), ..Request::get(url) });
     }
     url.query = Some(data);
     Some(Request::get(url))
