@@ -2,7 +2,7 @@
 
 use crate::dom::{Document, NodeId, ROOT};
 use crate::font::Fonts;
-use crate::html::{decode_bytes, escape, parse};
+use crate::html::{decode_bytes, escape, parse, parse_xhtml};
 use crate::image::Image;
 use crate::images::Images;
 use crate::layout::Layout;
@@ -25,7 +25,10 @@ pub struct Page {
 impl Page {
     /// The style sheets still have to be loaded.
     pub fn from_html(url: Url, html: &str) -> Page {
-        let mut doc = parse(html);
+        Page::from_document(url, parse(html))
+    }
+
+    fn from_document(url: Url, mut doc: Document) -> Page {
         doc.target = target(&doc, &url);
         let title = doc.find("title").map(|t| doc.text_content(t)).unwrap_or_default();
         let images = Images::new(base(&doc, &url));
@@ -46,7 +49,10 @@ impl Page {
             return Page::message(url, "The server sent an empty page", &format!("HTTP status {}", response.status));
         }
         match mime.as_str() {
-            "text/html" | "application/xhtml+xml" => Page::from_html(url, &decode_bytes(response.body, &content_type)),
+            "text/html" => Page::from_html(url, &decode_bytes(response.body, &content_type)),
+            "application/xhtml+xml" => {
+                Page::from_document(url, parse_xhtml(&decode_bytes(response.body, &content_type)))
+            }
             _ if mime.starts_with("image/") => match Image::new(response.body.into()) {
                 Some(image) => Page::from_image(url, image),
                 None => Page::message(url, "This type of image cannot be shown", &mime),

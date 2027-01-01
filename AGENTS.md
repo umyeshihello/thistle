@@ -180,6 +180,14 @@ and lint yourself.
   number of seeds, then put it back. Extend its lists with new tags, attributes
   and properties.
 - For decoders, the same goes for `damaged_files` in `src/image/tests.rs`.
+- Check against the web-platform-tests, which CI does too. Those in
+  `tests/standards/passing.txt` have to keep passing, and every improvement should
+  add some:
+  `tests/standards/fetch.sh ../wpt`, then
+  `cargo run --release --example wpt -- ../wpt`. `examples/wpt.rs` explains the
+  options. Our own tests only cover what we thought of.
+- Test what should not be there as well: missing, misplaced and wrongly nested
+  parts. Nothing that a page contains may disappear.
 - Look at real pages in the real window. Wikipedia, GitHub, BBC and Hacker News
   cover a lot. Passing tests do not show that a page looks right.
 - Update the README when something becomes supported, or its limits change.

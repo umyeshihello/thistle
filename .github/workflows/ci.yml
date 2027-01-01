@@ -46,6 +46,35 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked
 
+  # Pages that have to look exactly like their references.
+  standards:
+    runs-on: ubuntu-latest
+    env:
+      # Fast enough, and quicker to build.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y --no-install-recommends nasm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: standards
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@v4
+        id: wpt
+        with:
+          path: wpt
+          key: wpt-${{ hashFiles('tests/standards/fetch.sh', 'tests/standards/directories.txt') }}
+      - if: steps.wpt.outputs.cache-hit != 'true'
+        run: tests/standards/fetch.sh wpt
+      - run: cargo build --release --locked --example wpt
+      - run: target/release/examples/wpt wpt --save failures
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failures
+          path: failures
+
   linux:
     # An old version, so that the program also runs on older systems.
     runs-on: ubuntu-22.04
@@ -139,7 +168,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: [test, linux, windows]
+    needs: [test, standards, linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

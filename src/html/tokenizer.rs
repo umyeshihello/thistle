@@ -12,18 +12,22 @@ pub enum Token<'a> {
     },
     End(&'a str),
     Text(&'a str),
+    /// Text in which nothing has a special meaning. Only in XHTML.
+    Cdata(&'a str),
 }
 
 pub struct Tokenizer<'a> {
     rest: &'a str,
+    /// Whether this is XHTML, which is XML.
+    pub is_xml: bool,
     pub attrs: Vec<(&'a str, &'a str)>,
 }
 
 const WHITESPACE: [char; 5] = [' ', '\t', '\n', '\r', '\x0c'];
 
 impl<'a> Tokenizer<'a> {
-    pub fn new(html: &'a str) -> Self {
-        Tokenizer { rest: html, attrs: Vec::new() }
+    pub fn new(html: &'a str, is_xml: bool) -> Self {
+        Tokenizer { rest: html, is_xml, attrs: Vec::new() }
     }
 
     /// Splits off the first `n` bytes.
@@ -128,6 +132,14 @@ impl<'a> Iterator for Tokenizer<'a> {
                     self.take(4);
                     self.skip_past("-->");
                 }
+                Some('!') if self.is_xml && self.rest.starts_with("<![CDATA[") => {
+                    self.take(9);
+                    let text = self.take(self.rest.find("]]>").unwrap_or(self.rest.len()));
+                    self.take(3);
+                    if !text.is_empty() {
+                        return Some(Token::Cdata(text));
+                    }
+                }
                 // Doctypes, and markup errors that become comments.
                 Some('!' | '?' | '/') => self.skip_past(">"),
                 // A lone "<" is text.
@@ -200,7 +212,7 @@ mod tests {
 
     #[test]
     fn tags_and_text() {
-        let mut t = Tokenizer::new("<!DOCTYPE html><!-- <b> --><A HREF=x/y Class='a b' off>1 < 2</a ><br/>");
+        let mut t = Tokenizer::new("<!DOCTYPE html><!-- <b> --><A HREF=x/y Class='a b' off>1 < 2</a ><br/>", false);
         assert_eq!(t.next(), Some(Token::Start { name: "A", self_closing: false }));
         assert_eq!(t.attrs, [("HREF", "x/y"), ("Class", "a b"), ("off", "")]);
         assert_eq!(t.next(), Some(Token::Text("1 ")));
@@ -212,9 +224,17 @@ mod tests {
 
     #[test]
     fn raw_text() {
-        let mut t = Tokenizer::new("if (a</b) '</scripty>' </SCRIPT >x");
+        let mut t = Tokenizer::new("if (a</b) '</scripty>' </SCRIPT >x", false);
         assert_eq!(t.raw_text("script"), "if (a</b) '</scripty>' ");
         assert_eq!(t.next(), Some(Token::End("SCRIPT")));
+    }
+
+    #[test]
+    fn xhtml() {
+        let mut t = Tokenizer::new("<p/><![CDATA[<b>&amp;]]><![CDATA[]]>x<![CDATA[y", true);
+        assert_eq!(t.next(), Some(Token::Start { name: "p", self_closing: true }));
+        assert_eq!(t.next(), Some(Token::Cdata("<b>&amp;")));
+        assert_eq!((t.next(), t.next(), t.next()), (Some(Token::Text("x")), Some(Token::Cdata("y")), None));
     }
 
     #[test]
@@ -237,7 +257,7 @@ mod tests {
     #[test]
     fn unfinished_input() {
         for html in ["<", "</", "<a", "<a b", "<a b=", "<a b='c", "<!--", "<!", "&", "&#", "<é"] {
-            for token in Tokenizer::new(html) {
+            for token in Tokenizer::new(html, false) {
                 assert_ne!(token, Token::Text(""));
             }
         }

@@ -8,7 +8,6 @@ head, title, meta, link, base, template, datalist, iframe, math, audio, video, c
 source, track, noembed, noframes, col, colgroup, dialog:not([open]),
 details:not([open]) > :not(summary), input[type=hidden i], [hidden] { display: none }
 
-html { color: #202122 }
 body { margin: 8px }
 p, dl, ul, ol, menu, dir, blockquote, figure, pre, listing, xmp, plaintext { margin: 1em 0 }
 blockquote, figure { margin-left: 2.5em; margin-right: 2.5em }

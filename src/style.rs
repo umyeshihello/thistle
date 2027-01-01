@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(color("<p id=x style=color:#111>", &["p{color:#222!important}"]), 0x222222);
         assert_eq!(color("<a href=y id=x>", &["a{color:#111}"]), 0x111111, "author rules beat the defaults");
         assert_eq!(color("<p id=x>", &["@media (max-width:700px){p{color:#111}}", "p{color:#222}"]), 0x222222);
-        assert_eq!(color("<p id=x>", &["@media (min-width:700px){@media print{p{color:#111}}}"]), 0x202122);
+        assert_eq!(color("<p id=x>", &["@media (min-width:700px){@media print{p{color:#111}}}"]), 0);
     }
 
     #[test]

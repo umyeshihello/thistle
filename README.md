@@ -60,7 +60,8 @@ and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weez
 `re_rav1d`, `resvg`).
 
 `cargo run --release --example bench <url>` times each stage for a page, and
-`--example images <file>` does so for image files.
+`--example images <file>` does so for image files. `--example wpt` checks the
+engine against the [web-platform-tests](https://web-platform-tests.org).
 
 ## Images
 

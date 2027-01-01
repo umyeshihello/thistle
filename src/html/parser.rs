@@ -9,6 +9,7 @@ mod tags;
 
 use super::tokenizer::{Token, Tokenizer, decode_attr, decode_text, strip_newline};
 use crate::dom::{Document, NodeId, ROOT, StyleSource};
+use std::borrow::Cow;
 use tags::*;
 
 /// Deeper elements are added as siblings, so that code walking the tree can
@@ -31,17 +32,56 @@ struct Parser {
 }
 
 pub fn parse(html: &str) -> Document {
+    parse_as(html, false)
+}
+
+/// XHTML has the same elements. Unlike in HTML, all of them can be closed like
+/// `<p/>`, and no element has contents that are not markup.
+pub fn parse_xhtml(xhtml: &str) -> Document {
+    parse_as(xhtml, true)
+}
+
+fn parse_as(html: &str, is_xml: bool) -> Document {
     let mut parser = Parser::new();
-    let mut tokens = Tokenizer::new(html);
+    let mut tokens = Tokenizer::new(html, is_xml);
     while let Some(token) = tokens.next() {
         match token {
-            Token::Text(text) => parser.text(text),
+            Token::Text(text) => parser.text(text, decode_text),
+            Token::Cdata(text) => parser.text(text, |text, out| out.push_str(text)),
             Token::End(name) => parser.end_tag(name),
-            Token::Start { name, self_closing } => parser.start_tag(name, self_closing, &mut tokens),
+            Token::Start { name, self_closing } => {
+                parser.start_tag(name, self_closing, &mut tokens);
+                if is_xml && self_closing && !is_void(&name.to_ascii_lowercase()) {
+                    parser.end_tag(name);
+                }
+            }
         }
     }
     parser.doc.shrink();
     parser.doc
+}
+
+/// The contents of an element that has no markup inside, whose start tag was
+/// just read. Also reads its end tag.
+fn raw_text<'a>(tokens: &mut Tokenizer<'a>, tag: &str, self_closing: bool) -> Cow<'a, str> {
+    if tokens.is_xml && self_closing {
+        return "".into();
+    }
+    let raw = tokens.raw_text(tag);
+    tokens.next();
+    if !tokens.is_xml {
+        return raw.into();
+    }
+    // In XML, this is text like any other.
+    let mut text = String::new();
+    for token in Tokenizer::new(raw, true) {
+        match token {
+            Token::Text(part) => decode_text(part, &mut text),
+            Token::Cdata(part) => text.push_str(part),
+            _ => {}
+        }
+    }
+    text.into()
 }
 
 impl Parser {
@@ -158,7 +198,7 @@ impl Parser {
         self.push(id);
     }
 
-    fn text(&mut self, raw: &str) {
+    fn text(&mut self, raw: &str, decode: fn(&str, &mut String)) {
         let blank = raw.bytes().all(|b| b.is_ascii_whitespace());
         if self.in_head && self.current() == self.head {
             if blank {
@@ -179,7 +219,7 @@ impl Parser {
         let keep_whitespace = self.is_open("pre") || self.is_open("listing");
         let write = |out: &mut String| {
             let start = out.len();
-            decode_text(raw, out);
+            decode(raw, out);
             if !keep_whitespace {
                 collapse_whitespace(out, start);
             }
@@ -207,11 +247,10 @@ impl Parser {
             }
             "script" => {
                 // Dropped, as nothing uses scripts yet.
-                tokens.raw_text(tag);
-                tokens.next();
+                raw_text(tokens, tag, self_closing);
                 return;
             }
-            "style" => return self.style_element(tokens),
+            "style" => return self.style_element(tokens, self_closing),
             _ => {}
         }
         let head_content = matches!(tag, "title" | "meta" | "link" | "base" | "noscript" | "template");
@@ -234,15 +273,13 @@ impl Parser {
         }
         let is_raw = matches!(tag, "title" | "textarea" | "iframe" | "noembed" | "noframes" | "xmp");
         if is_raw && !foreign {
-            let raw = tokens.raw_text(tag);
+            let raw = raw_text(tokens, tag, self_closing);
             match tag {
-                "title" => self.doc.append_text(id, |out| decode_text(raw, out)),
-                "textarea" => self.doc.append_text(id, |out| decode_text(strip_newline(raw), out)),
-                "xmp" => self.doc.append_text(id, |out| out.push_str(raw)),
+                "title" => self.doc.append_text(id, |out| decode_text(&raw, out)),
+                "textarea" => self.doc.append_text(id, |out| decode_text(strip_newline(&raw), out)),
+                "xmp" => self.doc.append_text(id, |out| out.push_str(&raw)),
                 _ => {}
             }
-            // The end tag is next, and has nothing left to do.
-            tokens.next();
             return;
         }
         if matches!(tag, "pre" | "listing") {
@@ -266,7 +303,7 @@ impl Parser {
         self.doc.copy_attrs(source, element);
     }
 
-    fn style_element(&mut self, tokens: &mut Tokenizer) {
+    fn style_element(&mut self, tokens: &mut Tokenizer, self_closing: bool) {
         let attr = |name: &str| {
             let mut value = String::new();
             let found = tokens.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
@@ -274,8 +311,7 @@ impl Parser {
             value
         };
         let (media, kind) = (attr("media"), attr("type"));
-        let text = tokens.raw_text("style").to_string();
-        tokens.next();
+        let text = raw_text(tokens, "style", self_closing).into_owned();
         let is_css = kind.is_empty() || kind.eq_ignore_ascii_case("text/css");
         if is_css && !self.is_open("template") && !self.is_open("svg") {
             self.doc.style_sources.push(StyleSource { text, is_link: false, media });
@@ -553,5 +589,18 @@ mod tests {
         let doc = parse(&"<div>".repeat(100_000));
         let deepest = doc.descendants(ROOT).map(|n| doc.ancestors(n).take(1000).count()).max();
         assert!(deepest.unwrap() <= MAX_DEPTH + 2);
+    }
+
+    #[test]
+    fn xhtml() {
+        let doc = parse_xhtml(
+            "<?xml version='1.0'?><html><head><style><![CDATA[p>b{} ]]></style><style/><title/><script/></head>
+             <body><div/><p>a &amp; <![CDATA[<b>]]></p><textarea/><br/>c</body></html>",
+        );
+        let sources: Vec<_> = doc.style_sources.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(sources, ["p>b{} ", ""]);
+        let tags: Vec<_> = doc.children(doc.find("body").unwrap()).map(|n| doc.tag(n)).collect();
+        assert_eq!(tags.concat(), "divptextareabr");
+        assert_eq!(doc.text_content(ROOT), "a & <b>c");
     }
 }

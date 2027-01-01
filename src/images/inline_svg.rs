@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn restores_names_and_escapes() {
         let html = "<svg width=9 viewBox='0 0 2 1' onclick=x><title>t</title><linearGradient id=a></linearGradient><path d='M0 0' class=c fill=red data-x='&quot;&lt;'/>&lt;</svg>";
-        let expected = " color=\"#202122\" viewBox=\"0 0 2 1\"><linearGradient id=\"a\"></linearGradient><path d=\"M0 0\" fill=\"red\" data-x=\"&quot;&lt;\"></path>&lt;</svg>";
+        let expected = " color=\"#000000\" viewBox=\"0 0 2 1\"><linearGradient id=\"a\"></linearGradient><path d=\"M0 0\" fill=\"red\" data-x=\"&quot;&lt;\"></path>&lt;</svg>";
         assert_eq!(svg(html, ""), expected);
     }
 

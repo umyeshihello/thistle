@@ -4,7 +4,7 @@ mod entities;
 mod parser;
 mod tokenizer;
 
-pub use parser::parse;
+pub use parser::{parse, parse_xhtml};
 
 /// Escapes text for use in HTML content or attributes.
 pub fn escape(text: &str) -> String {
