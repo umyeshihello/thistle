@@ -6,9 +6,10 @@ use crate::css::{Content, Counts, Families, Keyword, Property, Sum, Unit, Value}
 use crate::font::{Base, Face, Metrics};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Display {
     None,
+    #[default]
     Inline,
     Block,
     InlineBlock,
@@ -23,8 +24,9 @@ pub enum Display {
     Caption,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Position {
+    #[default]
     Static,
     Relative,
     /// Out of the flow. Fixed elements scroll with the page.
@@ -37,9 +39,10 @@ pub enum Side {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Align {
     /// Depends on the direction.
+    #[default]
     Start,
     End,
     Left,
@@ -77,8 +80,9 @@ impl Align {
 }
 
 /// How the text of an inline element fits in with other directions.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Embedding {
+    #[default]
     None,
     Embed,
     /// Does not affect what is around it.
@@ -87,28 +91,31 @@ pub enum Embedding {
     Override,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum LineHeight {
+    #[default]
     Normal,
     /// A multiple of the font size.
     Factor(f32),
     Pixels(f32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Marker {
     None,
+    #[default]
     Bullet,
     Number,
 }
 
 /// How the contents of a flex container are distributed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Distribute {
     Start,
     Center,
     End,
     /// These depend on whether the order of the items is reversed.
+    #[default]
     FlexStart,
     FlexEnd,
     /// The start of columns.
@@ -120,16 +127,18 @@ pub enum Distribute {
 }
 
 /// Where a cell's contents go vertically.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Vertical {
+    #[default]
     Top,
     Middle,
     Bottom,
 }
 
 /// How an image fills its place.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Fit {
+    #[default]
     Fill,
     Cover,
     Contain,
@@ -176,7 +185,7 @@ pub struct Space {
 }
 
 /// `None` stands for `auto` or `none`. Arrays are top, right, bottom, left.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Style {
     // Inherited properties.
     pub size: f32,
@@ -311,79 +320,19 @@ impl Style {
     pub fn root(scale: f32) -> Style {
         Style {
             size: 16.0 * scale,
-            color: 0,
             weight: 400,
-            italic: false,
-            mono: false,
-            families: None,
-            web_fonts: 0,
-            rtl: false,
-            line_height: LineHeight::Normal,
-            align: Align::Start,
-            keep_spaces: false,
-            keep_lines: false,
             wrap: true,
-            marker: Marker::Bullet,
             visible: true,
-            collapse_borders: false,
-            caption_below: false,
-            border_spacing: 0.0,
-            fill: None,
-            stroke: None,
-            underline: false,
-            strike: false,
-            raise: 0.0,
-            transparent: false,
-            flat: false,
-            z_index: None,
-            content: None,
-            counter_reset: None,
-            counter_increment: None,
-            counter_set: None,
-            embedding: Embedding::None,
-            display: Display::Inline,
-            has_box: false,
-            boxless: false,
-            was_inline: false,
-            position: Position::Static,
-            float: None,
-            clear: (false, false),
             background: TRANSPARENT,
-            image: None,
-            mask: None,
             image_fit: Fit::Size(None, None),
-            image_position: (Length::ZERO, Length::ZERO),
             image_repeat: (true, true),
-            object_fit: Fit::Fill,
-            width: None,
-            height: None,
-            min_width: None,
-            min_height: None,
-            max_width: None,
-            max_height: None,
-            border_box: false,
             margin: [Some(Length::ZERO); 4],
-            padding: [Length::ZERO; 4],
             // "medium", which only shows with a border style.
             border_width: [(3.0 * scale).max(1.0).floor(); 4],
-            border_visible: [false; 4],
-            border_color: [None; 4],
-            inset: [None; 4],
-            translate: (Length::ZERO, Length::ZERO),
-            clip: false,
-            scrolls: false,
-            flow_root: false,
-            vertical: Vertical::Top,
-            column: false,
-            reverse: false,
-            wrap_items: false,
-            grow: 0.0,
             shrink: 1.0,
-            basis: None,
-            justify: Distribute::FlexStart,
             align_items: Distribute::Stretch,
-            align_self: None,
-            gap: (Length::ZERO, Length::ZERO),
+            // The rest is off, 0, or the default of its type.
+            ..Style::default()
         }
     }
 

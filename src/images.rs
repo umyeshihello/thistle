@@ -24,6 +24,7 @@ const MAX_FILES: usize = 16 << 20;
 
 pub type ImageId = u32;
 
+#[derive(Default)]
 pub struct Images {
     /// What addresses are relative to.
     base: Url,
@@ -69,14 +70,7 @@ enum State {
 
 impl Images {
     pub fn new(base: Url) -> Images {
-        Images {
-            base,
-            entries: Vec::new(),
-            by_source: HashMap::new(),
-            by_node: HashMap::new(),
-            shapes: None,
-            last_player: 0,
-        }
+        Images { base, ..Images::default() }
     }
 
     /// The image of an `<img>` element. `None` if there is nothing to show

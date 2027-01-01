@@ -86,6 +86,7 @@ pub struct Float {
 }
 
 /// The state of filling a column with content.
+#[derive(Default)]
 pub struct Flow {
     pub left: f32,
     pub width: f32,
@@ -134,28 +135,11 @@ impl Flow {
         Flow {
             left,
             width: width.max(1.0),
-            height: None,
             y,
-            margin: (0.0, 0.0),
-            tops: Vec::new(),
-            open_tops: Vec::new(),
-            floats: Vec::new(),
-            floated: Vec::new(),
-            waiting: Vec::new(),
-            align: Align::Start,
-            rtl: false,
-            strut: (0.0, 0.0),
-            line: Vec::new(),
             line_left: left,
             line_limit: width,
-            line_width: 0.0,
-            space: None,
             gap: Gap::Lines(1),
-            can_break: false,
-            lead: 0.0,
-            boxes: InlineBoxes::default(),
-            statics: Vec::new(),
-            marker: None,
+            ..Flow::default()
         }
     }
 
