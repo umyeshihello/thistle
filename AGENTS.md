@@ -31,7 +31,7 @@ Reference numbers, from a 2.5 GHz Xeon E5-2680 v3 in December 2026:
 | RAM with a simple page | 25 MB |
 | RAM with Wikipedia's Cat article | 30 MB |
 | Peak RAM while scrolling a gallery of hundreds of photos | 83 MB |
-| Release binary on Linux | 14 MB |
+| Release binary on Linux | 15 MB |
 
 These are for spotting regressions, not hard limits. Live pages change, so
 compare before and after on the same machine and the same day.
@@ -184,7 +184,8 @@ and lint yourself.
   cover a lot. Passing tests do not show that a page looks right.
 - Update the README when something becomes supported, or its limits change.
 - One subject per commit, with a message like "Add text selection".
-- To release, raise the version in `Cargo.toml` and push a tag like `v0.1.0`. The
-  release workflow builds everything, and offers the Windows program both
-  as it is and compressed with UPX.
+- To release, raise the version in `Cargo.toml` and push the commit and
+  a tag like `v0.1.0` together. CI tests and builds everything, and publishes
+  only if all of it has worked. It offers the Windows program both as it is and
+  compressed with UPX.
 - Report honestly what was tested, what was not, and what is left out.

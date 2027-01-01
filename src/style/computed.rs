@@ -161,6 +161,8 @@ pub struct Style {
     pub marker: Marker,
     pub visible: bool,
     pub collapse_borders: bool,
+    /// Where the caption of a table goes.
+    pub caption_below: bool,
     pub border_spacing: f32,
     /// `None` leaves these to the attributes of the SVG elements.
     pub fill: Option<Paint>,
@@ -275,6 +277,7 @@ impl Style {
             marker: Marker::Bullet,
             visible: true,
             collapse_borders: false,
+            caption_below: false,
             border_spacing: 0.0,
             fill: None,
             stroke: None,
@@ -351,6 +354,7 @@ impl Style {
             marker: self.marker,
             visible: self.visible,
             collapse_borders: self.collapse_borders,
+            caption_below: self.caption_below,
             border_spacing: self.border_spacing,
             fill: self.fill,
             stroke: self.stroke,
@@ -650,6 +654,7 @@ impl Style {
             P::TranslateX => self.translate.0 = length.unwrap_or_default(),
             P::TranslateY => self.translate.1 = length.unwrap_or_default(),
             P::BorderCollapse => self.collapse_borders = keyword == Some(K::Collapse),
+            P::CaptionSide => self.caption_below = keyword == Some(K::Bottom),
             P::BorderSpacing => self.border_spacing = pixels,
             P::FlexDirection => {
                 self.column = matches!(keyword, Some(K::Column | K::ColumnReverse));
@@ -770,6 +775,7 @@ impl Style {
             P::TranslateX => self.translate.0 = from.translate.0,
             P::TranslateY => self.translate.1 = from.translate.1,
             P::BorderCollapse => self.collapse_borders = from.collapse_borders,
+            P::CaptionSide => self.caption_below = from.caption_below,
             P::BorderSpacing => self.border_spacing = from.border_spacing,
             P::FlexDirection => (self.column, self.reverse) = (from.column, from.reverse),
             P::FlexWrap => self.wrap_items = from.wrap_items,

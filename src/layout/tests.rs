@@ -513,3 +513,27 @@ fn anchors_are_at_the_top_of_their_boxes() {
     assert_eq!(page("<input id=x>", ""), 50);
     assert_eq!(page("<p id=x>a", "display:none"), -1);
 }
+
+#[test]
+fn missing_table_parts() {
+    let css = "main{display:table} .r{display:table-row} .c{display:table-cell} .t{display:table-caption} p{margin:0}";
+    let at = |html: &str| plain(html, css);
+    // As on Wikipedia: an image and a caption, but no cell.
+    assert_eq!(at("<main><p>a</p><p class=t>b</p></main>"), ["b@0,0", "a@0,20"]);
+    assert_eq!(at("<main style=caption-side:bottom><p>a</p>\n<p class=t>b</p></main>c"), ["a@0,0", "b@0,20", "c@0,40"]);
+    assert_eq!(at("<main><p class=t>b</p></main>"), ["b@0,0"]);
+    let image = "<main style=caption-side:bottom><a style=display:block><img width=50 height=30 src=x></a><p class=t>b";
+    assert_eq!(at(image)[0], "image@0,0,50,30");
+    // Neighbours share a cell, and those outside of a row share that too.
+    let y =
+        |html: &str| at(html).iter().map(|i| i.split(',').nth(1).unwrap().to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(y("<main><div class=r>a<b>b</b></div></main>"), "0 0");
+    assert_eq!(y("<main>a<p>b</p><div class=r><p class=c>c</p></div><p>d</main>"), "0 20 40 60");
+    assert_eq!(y("<main>a<p class=c>b</p>c</main>"), "0 0 0");
+    assert_eq!(y("<main><div class=r>a<p class=c>b</p> <p class=c>c</p><p>d</p><p>e</p></div></main>"), "0 0 0 0 20");
+    // Wrappers around rows do not get in the way.
+    assert_eq!(y("<main><div><div class=r><p class=c>a</p><p class=c>b</p></div></div></main>"), "0 0");
+    // The table does not get narrower than the words of the caption.
+    assert_eq!(at("<main><p>a</p><p class=t>caption caption</p></main>").len(), 3);
+    assert_eq!(plain("<table><form></form><tr><td>a</table>", "td{padding:0}table{border-spacing:0}"), ["a@0,0"]);
+}

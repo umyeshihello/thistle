@@ -110,6 +110,7 @@ named! {
         Content "content", CounterReset "counter-reset", CounterIncrement "counter-increment", CounterSet "counter-set",
         TranslateX "-thistle-translate-x", TranslateY "-thistle-translate-y", Scale "-thistle-scale",
         ZIndex "z-index",
+        CaptionSide "caption-side",
         BorderCollapse "border-collapse", BorderSpacing "border-spacing",
         FlexDirection "flex-direction", FlexWrap "flex-wrap",
         FlexGrow "flex-grow", FlexShrink "flex-shrink", FlexBasis "flex-basis",
@@ -193,6 +194,7 @@ impl Property {
                 | ListStyle
                 | Visibility
                 | BorderCollapse
+                | CaptionSide
                 | BorderSpacing
         )
     }
@@ -287,6 +289,7 @@ impl Property {
                 ],
                 0,
             ),
+            CaptionSide => (&[K::Top, K::Bottom], 0),
             BorderCollapse => (&[K::Collapse, K::Separate], 0),
             BorderSpacing => (&[], LENGTH),
             FlexDirection => (&[K::Row, K::RowReverse, K::Column, K::ColumnReverse], 0),

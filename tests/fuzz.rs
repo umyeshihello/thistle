@@ -140,6 +140,7 @@ const VALUES: &[&str] = &[
     "table",
     "table-row",
     "table-cell",
+    "table-caption",
     "list-item",
     "absolute",
     "relative",

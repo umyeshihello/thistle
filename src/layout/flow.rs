@@ -252,8 +252,12 @@ impl Layouter<'_> {
 
     pub(super) fn children(&mut self, flow: &mut Flow, id: NodeId) {
         let doc = self.doc;
-        for child in doc.children(id) {
-            match doc.text_span(child) {
+        self.nodes(flow, doc.children(id));
+    }
+
+    pub(super) fn nodes(&mut self, flow: &mut Flow, nodes: impl Iterator<Item = NodeId>) {
+        for child in nodes {
+            match self.doc.text_span(child) {
                 Some(span) => self.text(flow, child, span, self.styles.get(child)),
                 None => self.element(flow, child),
             }

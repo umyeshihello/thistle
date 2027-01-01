@@ -127,8 +127,13 @@ impl Layouter<'_> {
     }
 
     pub(super) fn text_extent(&mut self, id: NodeId) -> Extent {
+        self.nodes_extent(std::iter::once(id))
+    }
+
+    /// The extent of nodes that are not all there is in their parent.
+    pub(super) fn nodes_extent(&mut self, nodes: impl Iterator<Item = NodeId>) -> Extent {
         let mut measure = Measure::default();
-        self.measure_node(id, &mut measure);
+        nodes.for_each(|node| self.measure_node(node, &mut measure));
         Extent { min: measure.extent.min.ceil() + 1.0, max: measure.extent.max.ceil() + 1.0 }
     }
 
