@@ -38,7 +38,7 @@ for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
 | Module | Job |
 |---|---|
 | `url` | URL parsing and resolution (RFC 3986, WHATWG URL) |
-| `net` | HTTP/1.1 (RFC 9112), HTTP/2 (RFC 9113), HPACK (RFC 7541), gzip (RFC 1951/1952), redirects, connection reuse, many requests at once |
+| `net` | HTTP/1.1 (RFC 9112), HTTP/2 (RFC 9113), HPACK (RFC 7541), gzip (RFC 1952), redirects, connection reuse, many requests at once |
 | `loader`, `pool` | Loading pages, style sheets and images in the background, and the cache (RFC 9111) |
 | `image` | Decoding image files, straight to the size they are shown at |
 | `images` | The images of a page: `srcset`, `<picture>`, inline SVG, and what is loaded and in memory |
@@ -55,9 +55,9 @@ for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
 
 Libraries are used only for TLS (`rustls`), opening a window (`winit`,
 `softbuffer`), the clipboard (`arboard`), fonts (`harfrust`, `wuff`,
-`ab_glyph_rasterizer`, `memmap2`), the order of right-to-left text (`unicode-bidi`)
-and the compression inside image files (`png`, `zune-jpeg`, `libwebp-sys`, `weezl`,
-`re_rav1d`, `resvg`).
+`ab_glyph_rasterizer`, `memmap2`), the order of right-to-left text (`unicode-bidi`),
+the compression of gzip (`flate2`) and that inside image files (`png`, `zune-jpeg`,
+`libwebp-sys`, `weezl`, `re_rav1d`, `resvg`).
 
 `cargo run --release --example bench <url>` times each stage for a page, and
 `--example images <file>` does so for image files. `--example wpt` checks the

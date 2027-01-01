@@ -24,6 +24,8 @@ weezl = { version = "0.2", default-features = false, features = ["alloc"] }
 zune-jpeg = "0.5"
 # The system clipboard.
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# The compression of gzip, which the PNG decoder uses as well.
+flate2 = "1"
 # TLS. The protocols above it (HTTP/1.1, HTTP/2, HPACK, gzip) are in src/net.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
