@@ -14,7 +14,8 @@ use crate::dom::{Document, NodeId, ROOT};
 use crate::font::FontSet;
 use computed::Units;
 pub use computed::{
-    Align, Display, Distribute, Embedding, Fit, Length, LineHeight, Marker, Paint, Position, Side, Style, Vertical,
+    Align, Display, Distribute, Embedding, Fit, Length, LineHeight, Marker, Paint, Position, Side, Space, Style,
+    Vertical,
 };
 use generated::Generator;
 use std::collections::HashMap;
@@ -73,7 +74,7 @@ impl Styles {
 /// those from the last time. Selectors do not see them.
 pub fn compute(doc: &mut Document, sheets: &[Sheet], window: Window) -> Styles {
     doc.remove_generated();
-    let root = Style::root(16.0 * window.scale);
+    let root = Style::root(window.scale);
     let units = Units::new(window);
     let viewport = window.viewport();
     let (mut rules, mut faces) = (Vec::new(), Vec::new());
@@ -295,7 +296,7 @@ impl<'a> Cascade<'a> {
 
         let scope = self.scope(parent, &ordered);
         let parent_style = &self.unique[parent as usize];
-        let mut style = parent_style.inherit();
+        let mut style = parent_style.inherit(self.units.scale);
         // Other properties can be relative to the font size, borders and
         // backgrounds to the text colour, and "start" is a side that depends
         // on the direction, so these three come first.
@@ -325,6 +326,11 @@ impl<'a> Cascade<'a> {
                 }
             }
         }
+        if style.boxless {
+            style.remove_box();
+        }
+        style.was_inline = style.is_inline();
+        style.check_box();
         // Floating and positioned elements are always blocks.
         if style.float.is_some() || style.is_out_of_flow() {
             style.display = match style.display {

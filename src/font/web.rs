@@ -174,6 +174,17 @@ impl WebFonts {
         None
     }
 
+    /// The first font of a group that is there and has a space, which is the one
+    /// that lines are made for (CSS Fonts Level 4, section 5.1).
+    pub fn first(&mut self, group: u16) -> Option<u16> {
+        let set = self.set.clone();
+        let group = set.groups.get(usize::from(group).checked_sub(1)?)?;
+        group.iter().find_map(|candidate| {
+            let face = Some(&set.faces[usize::from(candidate.face)]).filter(|face| face.covers(' '))?;
+            self.instance(*candidate, face, ' ')
+        })
+    }
+
     fn instance(&mut self, candidate: Candidate, face: &FontFace, c: char) -> Option<u16> {
         if let Some(known) = self.known.get(&candidate) {
             return Some(*known);

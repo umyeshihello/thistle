@@ -76,6 +76,11 @@ const PROPERTIES: &[&str] = &[
     "width",
     "height",
     "min-width",
+    "min-height",
+    "border-style",
+    "border-width",
+    "align-self",
+    "flex-basis",
     "max-width",
     "max-height",
     "margin",
@@ -154,6 +159,14 @@ const VALUES: &[&str] = &[
     "-1e30px",
     "50%",
     "300%",
+    "100%",
+    "justify",
+    "auto 0",
+    "column-reverse",
+    "flex-end",
+    "contents",
+    "solid",
+    "scroll",
     "-50%",
     "auto",
     "2em",
@@ -297,6 +310,7 @@ fn random_pages() {
             compute(&mut doc, &sheets, window);
             let styles = compute(&mut doc, &sheets, window);
             let layout = Layout::new(&doc, &styles, &mut fonts, &mut images, window);
+            assert_eq!(layout.painted().count(), layout.items.len());
             for item in &layout.items {
                 if let ItemKind::Image(index) = item.kind {
                     let tile = layout.images[index as usize].tile(item.rect, (30.0, 20.0));

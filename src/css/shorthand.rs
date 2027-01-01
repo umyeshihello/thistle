@@ -171,6 +171,8 @@ fn parse_special(name: &str, css: &str, longhands: &[Property]) -> Option<Option
             Some(vec![(longhands[0], Value::Counts(content::parse_counts(css, default)?))])
         }
         "flex" => flex(css),
+        // Only whole numbers, but calculations are rounded.
+        "z-index" if css.contains('.') && !css.contains('(') => None,
         "flex-flow" => each_once(css, longhands),
         "transform" | "-webkit-transform" => transform(css),
         "translate" => translate(css, false),

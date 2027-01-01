@@ -25,7 +25,7 @@ Reference numbers, from a 2.5 GHz Xeon E5-2680 v3 in December 2026:
 |---|---|
 | Parse the HTML of Wikipedia's Rust article (1 MB) | 28 ms |
 | Compute its styles | 35 ms |
-| Lay it out again (8,350 items) | 12 ms |
+| Lay it out again (8,900 items) | 13 ms |
 | Lay out the Arabic article about cats again (5,600 items) | 57 ms |
 | Redraw it at 1920 × 1080 | 6 ms |
 | RAM with a simple page | 25 MB |

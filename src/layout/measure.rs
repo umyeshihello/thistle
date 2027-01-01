@@ -23,6 +23,8 @@ struct Measure {
     line: f32,
     /// The length of what cannot be broken at the end of the line.
     unbroken: f32,
+    /// The same for what comes before the last place to break it.
+    before_break: f32,
 }
 
 impl Measure {
@@ -33,12 +35,25 @@ impl Measure {
         self.extent.max = self.extent.max.max(self.line);
     }
 
+    /// Adds the end of an inline element, which stays with what is before it.
+    fn add_end(&mut self, width: f32) {
+        if width != 0.0 {
+            self.line += width;
+            let part = if self.unbroken > 0.0 { &mut self.unbroken } else { &mut self.before_break };
+            *part += width;
+            self.extent.min = self.extent.min.max(*part);
+            self.extent.max = self.extent.max.max(self.line);
+        }
+    }
+
     fn allow_break(&mut self) {
-        self.unbroken = 0.0;
+        if self.unbroken > 0.0 {
+            self.before_break = std::mem::take(&mut self.unbroken);
+        }
     }
 
     fn end_line(&mut self) {
-        (self.line, self.unbroken) = (0.0, 0.0);
+        (self.line, self.unbroken, self.before_break) = (0.0, 0.0, 0.0);
     }
 
     fn add_block(&mut self, item: Extent) {
@@ -108,9 +123,8 @@ impl Layouter<'_> {
             Display::Table | Display::InlineTable => self.table_extent(id, style),
             _ => self.children_extent(id),
         };
-        // The extra pixel protects against rounding errors.
-        let outer = |width: f32| (width + style.frame_width(0.0)).ceil() + 1.0;
-        Extent { min: outer(inner.min), max: outer(inner.max) }
+        let frame = style.frame_width(0.0);
+        Extent { min: inner.min + frame, max: inner.max + frame }
     }
 
     /// The extent of the contents as lines and blocks.
@@ -134,7 +148,7 @@ impl Layouter<'_> {
     pub(super) fn nodes_extent(&mut self, nodes: impl Iterator<Item = NodeId>) -> Extent {
         let mut measure = Measure::default();
         nodes.for_each(|node| self.measure_node(node, &mut measure));
-        Extent { min: measure.extent.min.ceil() + 1.0, max: measure.extent.max.ceil() + 1.0 }
+        measure.extent
     }
 
     fn measure_children(&mut self, id: NodeId, measure: &mut Measure) {
@@ -168,11 +182,13 @@ impl Layouter<'_> {
                     measure.add(Extent { min: width, max: width });
                 }
             },
+            _ if style.display == Display::Inline && !is_image && !style.has_box => self.measure_children(id, measure),
             _ if style.display == Display::Inline && !is_image => {
                 let side = |side: usize| style.margin[side].map_or(0.0, |m| m.pixels) + style.frame(side, 0.0);
-                let lead = side(1) + side(3);
-                measure.add(Extent { min: lead, max: lead });
+                let (start, end) = if style.rtl { (side(1), side(3)) } else { (side(3), side(1)) };
+                measure.add(Extent { min: start, max: start });
                 self.measure_children(id, measure);
+                measure.add_end(end);
             }
             _ => {
                 let extent = self.margin_extent(id, style);

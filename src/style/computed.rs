@@ -3,7 +3,7 @@
 
 use crate::canvas::{Color, TRANSPARENT};
 use crate::css::{Content, Counts, Families, Keyword, Property, Sum, Unit, Value};
-use crate::font::{ASCENT, Base, DESCENT, Face};
+use crate::font::{Base, Face, Metrics};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,6 +47,33 @@ pub enum Align {
     Right,
     /// Centres blocks too.
     CenterAll,
+    /// Widens the spaces of every line but the last one.
+    Justify,
+}
+
+impl Align {
+    /// How far the start of a line moves when this much space is left over.
+    pub fn offset(self, rtl: bool, free: f32) -> f32 {
+        match self {
+            Align::Center | Align::CenterAll => free / 2.0,
+            Align::Left => 0.0,
+            Align::Right => free,
+            Align::Start | Align::Justify => {
+                if rtl {
+                    free
+                } else {
+                    0.0
+                }
+            }
+            Align::End => {
+                if rtl {
+                    0.0
+                } else {
+                    free
+                }
+            }
+        }
+    }
 }
 
 /// How the text of an inline element fits in with other directions.
@@ -81,6 +108,11 @@ pub enum Distribute {
     Start,
     Center,
     End,
+    /// These depend on whether the order of the items is reversed.
+    FlexStart,
+    FlexEnd,
+    /// The start of columns.
+    Right,
     Between,
     Around,
     Evenly,
@@ -135,6 +167,14 @@ impl Length {
     }
 }
 
+/// What percentages refer to: the size of the containing block.
+#[derive(Clone, Copy, Debug)]
+pub struct Space {
+    pub width: f32,
+    /// `None` if it depends on what is inside.
+    pub height: Option<f32>,
+}
+
 /// `None` stands for `auto` or `none`. Arrays are top, right, bottom, left.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Style {
@@ -177,8 +217,7 @@ pub struct Style {
     pub transparent: bool,
     /// Because of `transform: scale(0)` here or further up.
     pub flat: bool,
-    /// Whether `z-index` puts it below the rest of the page.
-    pub behind: bool,
+    pub z_index: Option<i32>,
 
     /// What is in a `::before` or `::after`, which only exist if it is set.
     pub content: Option<Arc<Content>>,
@@ -187,6 +226,13 @@ pub struct Style {
     pub counter_set: Option<Arc<Counts>>,
     pub embedding: Embedding,
     pub display: Display,
+    /// Whether anything of an inline element shows or takes up space besides
+    /// its contents. Follows from other properties.
+    pub has_box: bool,
+    /// From `display: contents`, which leaves only what is inside.
+    pub boxless: bool,
+    /// Whether it would be part of a line if it was not positioned.
+    pub was_inline: bool,
     pub position: Position,
     pub float: Option<Side>,
     pub clear: (bool, bool),
@@ -219,6 +265,8 @@ pub struct Style {
     /// From `transform`. Fractions are of the size of the box itself.
     pub translate: (Length, Length),
     pub clip: bool,
+    /// Whether it could be scrolled to see what is clipped.
+    pub scrolls: bool,
     /// From `display: flow-root`: contains its floats and margins.
     pub flow_root: bool,
     pub vertical: Vertical,
@@ -259,9 +307,10 @@ const MAX_FONT_SIZE: f32 = 1000.0;
 
 impl Style {
     /// The style of the document, which the root element inherits from.
-    pub fn root(font_size: f32) -> Style {
+    /// `scale` is the size of a CSS pixel.
+    pub fn root(scale: f32) -> Style {
         Style {
-            size: font_size,
+            size: 16.0 * scale,
             color: 0,
             weight: 400,
             italic: false,
@@ -286,13 +335,16 @@ impl Style {
             raise: 0.0,
             transparent: false,
             flat: false,
-            behind: false,
+            z_index: None,
             content: None,
             counter_reset: None,
             counter_increment: None,
             counter_set: None,
             embedding: Embedding::None,
             display: Display::Inline,
+            has_box: false,
+            boxless: false,
+            was_inline: false,
             position: Position::Static,
             float: None,
             clear: (false, false),
@@ -312,12 +364,14 @@ impl Style {
             border_box: false,
             margin: [Some(Length::ZERO); 4],
             padding: [Length::ZERO; 4],
-            border_width: [0.0; 4],
+            // "medium", which only shows with a border style.
+            border_width: [(3.0 * scale).max(1.0).floor(); 4],
             border_visible: [false; 4],
             border_color: [None; 4],
             inset: [None; 4],
             translate: (Length::ZERO, Length::ZERO),
             clip: false,
+            scrolls: false,
             flow_root: false,
             vertical: Vertical::Top,
             column: false,
@@ -326,7 +380,7 @@ impl Style {
             grow: 0.0,
             shrink: 1.0,
             basis: None,
-            justify: Distribute::Start,
+            justify: Distribute::FlexStart,
             align_items: Distribute::Stretch,
             align_self: None,
             gap: (Length::ZERO, Length::ZERO),
@@ -334,11 +388,12 @@ impl Style {
     }
 
     /// What a child has before any of its own declarations apply.
-    pub fn inherit(&self) -> Style {
-        let initial = Style::root(self.size);
+    pub fn inherit(&self, scale: f32) -> Style {
+        let initial = Style::root(scale);
         // Decorations of a box are drawn across everything inside it, except
         // in boxes that are not part of its lines.
         Style {
+            size: self.size,
             color: self.color,
             weight: self.weight,
             italic: self.italic,
@@ -377,16 +432,24 @@ impl Style {
         Face::new(base, self.web_fonts)
     }
 
-    /// The extent of a line above and below the baseline.
-    pub fn line_extent(&self) -> (f32, f32) {
-        let content = (ASCENT + DESCENT) * self.size;
+    /// The extent of a line above and below the baseline, given those of its
+    /// font.
+    pub fn line_extent(&self, font: Metrics) -> (f32, f32) {
         let line = match self.line_height {
-            LineHeight::Normal => content,
+            LineHeight::Normal => return font.line_extent(),
             LineHeight::Factor(factor) => factor * self.size,
             LineHeight::Pixels(pixels) => pixels,
         };
-        let ascent = ASCENT * self.size + (line - content) / 2.0;
+        // Whole pixels above keep the text of all lines equally sharp.
+        let ascent = font.ascent + ((line - font.ascent - font.descent) / 2.0).floor();
         (ascent, line - ascent)
+    }
+
+    /// Takes away everything that `display: contents` does not show.
+    pub fn remove_box(&mut self) {
+        (self.background, self.image, self.mask) = (TRANSPARENT, None, None);
+        (self.border_visible, self.padding, self.margin) = ([false; 4], [Length::ZERO; 4], [Some(Length::ZERO); 4]);
+        (self.position, self.float) = (Position::Static, None);
     }
 
     pub fn is_hidden(&self) -> bool {
@@ -438,16 +501,52 @@ impl Style {
         width.min(max).max(min)
     }
 
-    /// The height including border and padding, given that of the contents.
-    /// Percentages are ignored, as heights of containers are not known.
-    pub fn outer_height(&self, content: f32, container: f32) -> f32 {
-        let frame = self.frame_height(container);
-        let fixed = |height: Option<Length>| {
-            let height = height?.fixed()?;
-            Some(if self.border_box { height.max(frame) } else { height + frame })
+    /// Turns a `height` value into the height including border and padding.
+    /// `None` if it is a percentage of something that is not known.
+    pub fn resolve_height(&self, height: Option<Length>, space: Space) -> Option<f32> {
+        let height = match space.height {
+            Some(container) => height?.of(container),
+            None => height?.fixed()?,
         };
-        let height = fixed(self.height).unwrap_or(content + frame);
-        height.min(fixed(self.max_height).unwrap_or(f32::MAX)).max(fixed(self.min_height).unwrap_or(0.0))
+        let frame = self.frame_height(space.width);
+        Some(if self.border_box { height.max(frame) } else { height.max(0.0) + frame })
+    }
+
+    /// `min-height` and `max-height` including border and padding.
+    pub fn height_limits(&self, space: Space) -> (f32, f32) {
+        let max = self.resolve_height(self.max_height, space).unwrap_or(f32::MAX);
+        (self.resolve_height(self.min_height, space).unwrap_or(0.0), max)
+    }
+
+    /// The height including border and padding, if it does not depend on the
+    /// contents.
+    pub fn definite_height(&self, space: Space) -> Option<f32> {
+        let (min, max) = self.height_limits(space);
+        Some(self.resolve_height(self.height, space)?.min(max).max(min))
+    }
+
+    /// The height including border and padding, given that of the contents.
+    pub fn outer_height(&self, content: f32, space: Space) -> f32 {
+        let (min, max) = self.height_limits(space);
+        let height = self.resolve_height(self.height, space);
+        height.unwrap_or_else(|| content + self.frame_height(space.width)).min(max).max(min)
+    }
+
+    /// Whether its height depends on that of the container.
+    pub fn has_relative_height(&self) -> bool {
+        [self.height, self.min_height, self.max_height].iter().flatten().any(|h| h.fraction != 0.0)
+    }
+
+    /// Finds out `has_box`, once everything else is known.
+    pub fn check_box(&mut self) {
+        let is_zero = |side: usize| self.margin[side].is_none_or(|m| m == Length::ZERO);
+        self.has_box = self.background != TRANSPARENT
+            || self.image.is_some()
+            || self.mask.is_some()
+            || self.border_visible != [false; 4]
+            || self.padding != [Length::ZERO; 4]
+            || !is_zero(1)
+            || !is_zero(3);
     }
 
     /// Applies one declaration.
@@ -458,7 +557,7 @@ impl Style {
         match keyword {
             Some(K::Inherit) => return self.copy(property, parent),
             Some(K::Unset) if property.is_inherited() => return self.copy(property, parent),
-            Some(K::Unset | K::Initial) => return self.copy(property, &Style::root(16.0 * units.scale)),
+            Some(K::Unset | K::Initial) => return self.copy(property, &Style::root(units.scale)),
             _ => {}
         }
         let em = if property == P::FontSize { parent.size } else { self.size };
@@ -568,6 +667,7 @@ impl Style {
                     Some(K::End) => Align::End,
                     Some(K::Center) => Align::Center,
                     Some(K::LegacyCenter) => Align::CenterAll,
+                    Some(K::Justify) => Align::Justify,
                     _ => Align::Start,
                 }
             }
@@ -618,7 +718,10 @@ impl Style {
             }
             P::Visibility => self.visible = keyword == Some(K::Visible),
             P::Opacity => self.transparent = parent.transparent || number.or(length.map(|l| l.pixels)) == Some(0.0),
-            P::Overflow => self.clip = keyword != Some(K::Visible),
+            P::Overflow => {
+                self.clip = keyword != Some(K::Visible);
+                self.scrolls = matches!(keyword, Some(K::Auto | K::Scroll));
+            }
             P::BoxSizing => self.border_box = keyword == Some(K::BorderBox),
             P::Width => self.width = length,
             P::Height => self.height = length,
@@ -650,7 +753,7 @@ impl Style {
             }
             P::Top | P::Right | P::Bottom | P::Left => self.inset[side(P::Top)] = length,
             P::Scale => self.flat = parent.flat || number == Some(0.0),
-            P::ZIndex => self.behind = number.is_some_and(|n| n < 0.0),
+            P::ZIndex => self.z_index = number.map(|n| n.round() as i32),
             P::TranslateX => self.translate.0 = length.unwrap_or_default(),
             P::TranslateY => self.translate.1 = length.unwrap_or_default(),
             P::BorderCollapse => self.collapse_borders = keyword == Some(K::Collapse),
@@ -664,7 +767,7 @@ impl Style {
             P::FlexGrow => self.grow = number.unwrap_or(0.0),
             P::FlexShrink => self.shrink = number.unwrap_or(1.0),
             P::FlexBasis => self.basis = length,
-            P::JustifyContent => self.justify = distribute(keyword).unwrap_or(Distribute::Start),
+            P::JustifyContent => self.justify = justify(keyword),
             P::AlignItems => self.align_items = distribute(keyword).unwrap_or(Distribute::Stretch),
             P::AlignSelf => self.align_self = distribute(keyword),
             P::RowGap => self.gap.0 = length.unwrap_or_default(),
@@ -688,6 +791,7 @@ impl Style {
     fn set_display(&mut self, keyword: Option<Keyword>) {
         use Keyword as K;
         self.flow_root = keyword == Some(K::FlowRoot);
+        self.boxless = keyword == Some(K::Contents);
         self.display = match keyword {
             Some(K::None | K::TableColumn | K::TableColumnGroup) => Display::None,
             Some(K::Block | K::FlowRoot) => Display::Block,
@@ -710,7 +814,9 @@ impl Style {
         use Property as P;
         let side = |first: Property| property as usize - first as usize;
         match property {
-            P::Display => (self.display, self.flow_root) = (from.display, from.flow_root),
+            P::Display => {
+                (self.display, self.flow_root, self.boxless) = (from.display, from.flow_root, from.boxless);
+            }
             P::Position => self.position = from.position,
             P::Float => self.float = from.float,
             P::Clear => self.clear = from.clear,
@@ -746,7 +852,7 @@ impl Style {
             P::ListStyle => self.marker = from.marker,
             P::Visibility => self.visible = from.visible,
             P::Opacity => self.transparent |= from.transparent,
-            P::Overflow => self.clip = from.clip,
+            P::Overflow => (self.clip, self.scrolls) = (from.clip, from.scrolls),
             P::BoxSizing => self.border_box = from.border_box,
             P::Width => self.width = from.width,
             P::Height => self.height = from.height,
@@ -771,7 +877,7 @@ impl Style {
             }
             P::Top | P::Right | P::Bottom | P::Left => self.inset[side(P::Top)] = from.inset[side(P::Top)],
             P::Scale => self.flat |= from.flat,
-            P::ZIndex => self.behind = from.behind,
+            P::ZIndex => self.z_index = from.z_index,
             P::TranslateX => self.translate.0 = from.translate.0,
             P::TranslateY => self.translate.1 = from.translate.1,
             P::BorderCollapse => self.collapse_borders = from.collapse_borders,
@@ -833,6 +939,15 @@ fn named_size(keyword: Keyword) -> f32 {
         Keyword::XLarge => 24.0,
         Keyword::XxLarge => 32.0,
         _ => 16.0,
+    }
+}
+
+fn justify(keyword: Option<Keyword>) -> Distribute {
+    match keyword {
+        Some(Keyword::FlexStart) => Distribute::FlexStart,
+        Some(Keyword::FlexEnd) => Distribute::FlexEnd,
+        Some(Keyword::Right) => Distribute::Right,
+        keyword => distribute(keyword).unwrap_or(Distribute::FlexStart),
     }
 }
 

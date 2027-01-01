@@ -100,13 +100,17 @@ engine against the [web-platform-tests](https://web-platform-tests.org).
 - **Selectors**: types, classes, ids, attributes, all combinators, `:is()`,
   `:not()`, `:where()`, `:nth-child()`, `:target` and similar.
 - **Properties**: colours, fonts, text, backgrounds, borders, box sizes, lists,
-  `display` (block, inline, flex, table), `float`, `position`, `overflow`,
-  `visibility`, `opacity: 0`, and `translate`.
+  `display` (block, inline, flex, table), `float`, `position`, `z-index`,
+  `overflow`, `visibility`, `opacity: 0`, and `translate`.
 - `::before` and `::after` with text, `attr()`, counters, quotes and images. Their
   text cannot be selected, as in other browsers.
 - **Not supported yet**: grid, `:hover`, CSS animations,
-  gradients, `z-index` (except below 0), rounded corners, shadows, sticky and fixed
-  positioning (fixed elements scroll with the page), cascade layer order.
+  gradients, rounded corners, shadows, sticky and fixed
+  positioning (fixed elements scroll with the page), cascade layer order,
+  `align-content`, flex columns that wrap, rows of tables that fill a height,
+  `min-content` and the like, `text-align-last`, and the offsets of positioned
+  elements inside of inline ones with `position: relative`, which refer to the
+  block around them.
 
 ## Limitations
 
@@ -116,6 +120,9 @@ engine against the [web-platform-tests](https://web-platform-tests.org).
 - Of web fonts, `local()`, `font-stretch` and `font-feature-settings` are ignored.
 - Host names must be ASCII. Pages must be UTF-8 or windows-1252.
 - Pages cannot be scrolled sideways, so `white-space: pre` wraps.
+- Nothing inside of a page can be scrolled either. Boxes that would need it grow
+  with their contents if their height is a percentage or comes from flexbox.
+- Justified text only gets wider spaces, so Chinese and Japanese stay as they are.
 
 ## License
 

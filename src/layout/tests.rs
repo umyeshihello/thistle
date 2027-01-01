@@ -34,7 +34,7 @@ fn styled(html: &str, css: &str, width: f32) -> Vec<String> {
             ItemKind::Image(_) => format!("image@{x},{y},{w},{h}"),
         }
     };
-    layout.items.iter().map(describe).collect()
+    layout.painted().map(|(_, item)| describe(item)).collect()
 }
 
 fn texts(html: &str, width: f32) -> Vec<String> {
@@ -54,7 +54,7 @@ fn wraps_lines() {
     assert_eq!(texts("aaa <a href=x>bbb</a>, c", 80.0), ["aaa", "bbb", ", c"]);
     // "bbb," moves to the next line as one.
     let items = styled("aaa <a href=x>bbb</a>,", "", 75.0);
-    assert!(items[1].starts_with("bbb@8,28") && items[2].contains(",28"), "{items:?}");
+    assert!(items[1].starts_with("bbb@8,27") && items[2].contains(",27"), "{items:?}");
     assert_eq!(texts("wwwwwwwwww", 60.0), ["www", "www", "www", "w"]);
     // Room for two and a half characters, whichever font they come from.
     let character = Fonts::default().width(Face::REGULAR, 16.0, "日");
@@ -64,11 +64,11 @@ fn wraps_lines() {
 
 #[test]
 fn blocks_and_margins() {
-    // Lines are 20.32 pixels high, and adjoining margins of 16 collapse, also
+    // Lines are 19 pixels high, and adjoining margins of 16 collapse, also
     // with that of the body.
     let html = "<p>a</p><div><p>b</div>c<br><br>d";
-    assert_eq!(styled(html, "", 300.0), ["a@8,16", "b@8,52", "c@8,89", "d@8,129"]);
-    assert_eq!(layout(html, "", 300.0).1.height as i32, 157);
+    assert_eq!(styled(html, "", 300.0), ["a@8,16", "b@8,51", "c@8,86", "d@8,124"]);
+    assert_eq!(layout(html, "", 300.0).1.height as i32, 151);
     assert_eq!(texts("<pre>a  b\n\n c</pre>", 300.0), ["a  b", " c"]);
     assert_eq!(texts("<p hidden>x<title>y</title>z", 300.0), Vec::<String>::new());
 }
@@ -110,7 +110,7 @@ fn inline_boxes() {
     assert!(items[2].starts_with("fill@") && items[2].ends_with(",0,50,40"), "{items:?}");
     // Without text, the bottom of the box is on the baseline.
     let items = plain("<span>a</span>b<b></b>d", css);
-    assert_eq!((items[0].as_str(), items[2].ends_with(",0,50,40")), ("a@15,24", true), "{items:?}");
+    assert_eq!((items[0].as_str(), items[2].ends_with(",0,50,40")), ("a@15,25", true), "{items:?}");
     assert_eq!(plain("<code>a b</code>", "code{background:red;font-size:10px}").len(), 2);
 }
 
@@ -167,7 +167,7 @@ fn table_widths() {
     assert!(items[0].starts_with("fill@30"), "grows to the left: {items:?}");
     // Boxes can be tables too, and cells do without rows.
     let items = plain("<div><p>a</p><p>b</p></div>", "div{display:table;width:200px} p{display:table-cell}");
-    assert_eq!(items, ["a@0,0", "b@96,0"]);
+    assert_eq!(items, ["a@0,0", "b@98,0"]);
 }
 
 #[test]
@@ -202,6 +202,16 @@ fn flex_columns() {
     assert_eq!([&items[1], &items[3]], ["fill@150,30,100,20", "fill@0,60,400,20"]);
 }
 
+#[test]
+fn flex_rows_have_limits() {
+    let css = "main{display:flex;max-height:50px} p{margin:0;background:red;width:20px} b{display:block;height:90px}";
+    assert_eq!(plain("<main><p><b></b></p></main>a", css), ["fill@0,0,20,50", "a@0,50"]);
+    let auto =
+        "main{display:flex;height:60px} p{margin:0;background:red;width:20px} .a{margin:auto 0} .b{margin-top:auto}";
+    let items = plain("<main><p class=a>a<p class=b>b<p>c", auto);
+    assert_eq!([&items[0], &items[2], &items[4]], ["fill@0,20,20,20", "fill@20,40,20,20", "fill@40,0,20,60"]);
+}
+
 /// An image of 40 * 20 pixels.
 const IMAGE: &str = "src=\"data:,<svg width='40' height='20'/>\"";
 
@@ -209,13 +219,13 @@ const IMAGE: &str = "src=\"data:,<svg width='40' height='20'/>\"";
 fn image_sizes() {
     let one = |attrs: &str, css: &str| plain(&format!("<img {IMAGE} {attrs}>"), css).join(" ");
     assert_eq!(one("", ""), "image@0,0,40,20");
-    assert_eq!(one("width=20", ""), "image@0,6,20,10");
-    assert_eq!(one("height=10", ""), "image@0,6,20,10");
+    assert_eq!(one("width=20", ""), "image@0,5,20,10");
+    assert_eq!(one("height=10", ""), "image@0,5,20,10");
     assert_eq!(one("width=100 height=100", ""), "image@0,0,100,100");
     assert_eq!(one("width=100 height=100", "img{height:auto}"), "image@0,0,100,50");
     assert_eq!(one("width=1000 height=500", "img{max-width:100%;height:auto}"), "image@0,0,400,200");
     assert_eq!(one("", "img{width:50%;display:block}"), "image@0,0,200,100");
-    assert_eq!(one("", "img{max-height:10px}"), "image@0,6,20,10");
+    assert_eq!(one("", "img{max-height:10px}"), "image@0,5,20,10");
     assert_eq!(one("", "img{min-width:80px}"), "image@0,0,80,40");
     assert_eq!(one("", "img{padding:5px;box-sizing:border-box;width:50px}"), "image@5,5,40,20");
     assert_eq!(
@@ -232,10 +242,10 @@ fn image_sizes() {
 fn images_among_text() {
     // On the baseline, and in the middle of lowercase letters.
     let items = plain(&format!("a<img {IMAGE}>b"), "");
-    assert_eq!(items[0], "a@0,4");
-    assert!(items[1].ends_with(",0,40,20") && items[2].ends_with(",4"), "{items:?}");
+    assert_eq!(items[0], "a@0,5");
+    assert!(items[1].ends_with(",0,40,20") && items[2].ends_with(",5"), "{items:?}");
     let items = plain(&format!("a<img {IMAGE} style=vertical-align:middle>"), "");
-    assert!(items[0] == "a@0,0" && items[1].ends_with(",2,40,20"), "{items:?}");
+    assert!(items[0] == "a@0,0" && items[1].ends_with(",1,40,20"), "{items:?}");
     let items = plain(&format!("<img {IMAGE} align=left><p>a"), "p{margin:0}");
     assert_eq!(items, ["a@40,0", "image@0,0,40,20"]);
     let items = plain(&format!("<div><img {IMAGE}><p>a</div>"), "div{display:flex} p{margin:0}");
@@ -248,7 +258,7 @@ fn images_among_text() {
 #[test]
 fn images_without_a_size() {
     assert_eq!(plain("<img src=x width=100 height=50 style='width:50px;height:auto'>", ""), ["image@0,0,50,25"]);
-    assert_eq!(plain("<img src=x>a", ""), ["image@0,16,0,0", "a@0,0"], "takes no space yet");
+    assert_eq!(plain("<img src=x>a", ""), ["image@0,15,0,0", "a@0,0"], "takes no space yet");
     assert_eq!(plain("<img src='data:,x' alt='some text'>", ""), ["some text@0,0"]);
     assert_eq!(plain("<img src='data:,x' alt=''>a", ""), ["a@0,0"]);
 }
@@ -257,7 +267,7 @@ fn images_without_a_size() {
 fn inline_svg() {
     assert_eq!(plain("<svg width=16 height=16><title>t</title></svg>", ""), ["image@0,0,16,16"]);
     assert_eq!(plain("<svg viewBox='0 0 4 1'></svg>", "svg{display:block}"), ["image@0,0,400,100"]);
-    assert_eq!(plain("<svg viewBox='0 0 4 1'></svg>", "svg{width:2em;height:1em;font-size:10px}"), ["image@0,6,20,10"]);
+    assert_eq!(plain("<svg viewBox='0 0 4 1'></svg>", "svg{width:2em;height:1em;font-size:10px}"), ["image@0,5,20,10"]);
     assert_eq!(plain("<svg style=display:none></svg>a", ""), ["a@0,0"]);
 }
 
@@ -298,13 +308,14 @@ fn positioned_boxes() {
     let items = |extra: &str| plain("<div>a<p>b</p>c</div>d", &format!("{css} {extra}"));
     assert_eq!(items("p{top:10px;left:20px;width:30px}")[3..], ["fill@70,60,30,20", "b@70,60"]);
     assert_eq!(items("p{top:0;right:0;width:30px}")[3], "fill@320,50,30,20");
-    assert_eq!(items("p{left:0;right:0}")[3], "fill@50,50,300,20");
+    // Without an offset, a block goes below the line before it.
+    assert_eq!(items("p{left:0;right:0}")[3], "fill@50,70,300,20");
     // Relative to the height, which is only known at the end.
     assert_eq!(items("p{bottom:10px;left:0;width:30px}")[3], "fill@50,120,30,20");
     assert_eq!(items("div{height:auto} p{top:50%;left:0;width:30px}")[3], "fill@50,60,30,20");
     assert_eq!(items("p{left:0;top:0;width:30px;transform:translate(-100%,50%)}")[3], "fill@20,60,30,20");
     let moved = plain("<p>a</p>b", "p{position:relative;top:5px;left:7px;margin:0}");
-    assert_eq!(moved, ["a@7,5", "b@0,20"]);
+    assert_eq!(moved, ["b@0,20", "a@7,5"], "drawn on top");
 }
 
 #[test]
@@ -450,11 +461,11 @@ fn generated_boxes() {
     assert_eq!(one("display:block;transform:scaleX(0)"), ["a@0,0"]);
     assert_eq!(one("display:inline"), ["a@0,0"], "nothing to show");
     let items = plain("<div>a</div>", "div{display:flex;justify-content:space-between} div::after{content:'b'}");
-    assert!(items[0] == "a@0,0" && items[1].starts_with("b@38"), "{items:?}");
+    assert!(items[0] == "a@0,0" && items[1].starts_with("b@390"), "{items:?}");
     // Clears floats.
     let html = "<div><p>a</div>b";
     let float = "p{float:left;margin:0;height:50px}";
-    assert_eq!(plain(html, float)[0], "b@11,0");
+    assert_eq!(plain(html, float)[0], "b@10,0");
     assert_eq!(plain(html, &format!("{float} div::after{{content:'';display:table;clear:both}}"))[0], "b@0,50");
 }
 
@@ -536,4 +547,270 @@ fn missing_table_parts() {
     // The table does not get narrower than the words of the caption.
     assert_eq!(at("<main><p>a</p><p class=t>caption caption</p></main>").len(), 3);
     assert_eq!(plain("<table><form></form><tr><td>a</table>", "td{padding:0}table{border-spacing:0}"), ["a@0,0"]);
+}
+
+#[test]
+fn inline_borders_and_padding() {
+    // Lines do not get higher, so the box sticks out of them.
+    let css = "b{font-weight:400;border:2px solid;padding:3px 5px;margin:0 10px;background:red}";
+    let items = plain("a<b>b</b>c<br>d", css);
+    assert_eq!(items[..4], ["fill@20,-5,24,29", "border@20,-5,24,29", "a@0,0", "b@27,0"], "{items:?}");
+    assert_eq!(items[5], "d@0,20");
+    assert!(items[4].starts_with("c@54,"), "{items:?}");
+    // Where it is broken, it has no border. Its end stays with its last word.
+    let wide = format!("{css} p{{margin:0;width:60px}}");
+    let items = plain("<p><b>bb cc</b> d", &wide);
+    assert_eq!(items[0], "fill@10,-5,27,29");
+    let borders = items.iter().filter(|i| i.starts_with("fill") && (i.contains(",2,29") || i.ends_with(",2")));
+    assert_eq!(borders.count(), 6, "{items:?}");
+    let right = plain("<p>aaa <b>b</b>c", &format!("{wide} p{{width:62px}}"));
+    assert!(right.last().unwrap().ends_with(",20") && right[1] == "fill@10,15,24,29", "{right:?}");
+    // Background images, empty elements, and spaces at the edges.
+    assert_eq!(plain("<i>b</i>", "i{background:url(x);padding:4px 0}")[0], "image@0,-4,10,27");
+    assert_eq!(plain("<i></i>a", "i{background:red;padding:5px}"), ["fill@0,-5,10,29", "a@10,0"]);
+    assert_eq!(plain("<i></i>", "i{background:red;border-top:1px solid}"), Vec::<String>::new());
+    let gaps = plain("a <i></i> b", "i{border-left:9px solid}");
+    assert_eq!(gaps[2], "b@24,0", "only one space: {gaps:?}");
+    assert_eq!(plain("<i>a </i>b", "i{background:red}")[0], "fill@0,0,15,19");
+    // The same boxes inside of each other, from the outside.
+    let nested =
+        plain("<i>a<u>b</u></i>", "i{background:red;padding:0 5px} u{background:blue;margin:0 2px;padding:1px}");
+    assert_eq!(nested[..2], ["fill@0,0,36,19", "fill@17,-1,12,21"]);
+    assert_eq!(plain("<i>a</i>", "i{display:contents;border:1px solid;padding:9px}"), ["a@0,0"]);
+}
+
+#[test]
+fn inline_boxes_around_blocks() {
+    // Edges that take up space get lines of their own around the block, which
+    // has no background from outside.
+    let html = "<i><p>a</p></i>b";
+    let css = "p{margin:0} i{background:red;";
+    assert_eq!(plain(html, &format!("{css}}}")), ["a@0,0", "b@0,20"]);
+    let items = plain(html, &format!("{css}padding:5px}}"));
+    assert_eq!(items, ["fill@0,-5,5,29", "a@0,20", "fill@0,35,5,29", "b@5,40"]);
+}
+
+#[test]
+fn inline_boxes_from_right_to_left() {
+    let css = "p{margin:0;direction:rtl} b{font-weight:400;background:red;padding-left:20px;margin-right:5px}";
+    // The sides stay, whichever direction the text has.
+    for (html, right) in [("<p><b>אב</b>", 395), ("<p><b>ab</b>", 395), ("<p>ג<b>אב</b>", 388), ("<p><b>ג ab</b>", 395)]
+    {
+        let items = plain(html, css);
+        let fill = items.iter().find(|i| i.starts_with("fill")).unwrap();
+        let sides: Vec<i32> = fill[5..].split(',').map(|n| n.parse().unwrap()).collect();
+        let text = items.iter().find(|i| i.starts_with("אב") || i.starts_with("ab")).unwrap();
+        let x: i32 = text.split(['@', ',']).nth(1).unwrap().parse().unwrap();
+        assert!((sides[0] + sides[2] - right).abs() <= 1 && x - sides[0] == 20, "{items:?}");
+    }
+}
+
+#[test]
+fn default_border_width() {
+    assert_eq!(plain("<p>a", "p{margin:0;border-style:solid}"), ["border@0,0,400,26", "a@3,3"]);
+    assert_eq!(plain("<p>a", "p{margin:0;border-left:dotted}"), ["fill@0,0,3,20", "a@3,0"]);
+    assert_eq!(plain("<p>a", "p{margin:0;border:solid;border-width:initial}")[1], "a@3,3");
+    assert_eq!(plain("<p>a", "p{margin:0;border-color:red}"), ["a@0,0"]);
+}
+
+#[test]
+fn percentages_of_heights() {
+    let css = "main{display:block;height:200px} p{margin:0;background:red;";
+    let one = |html: &str, more: &str| plain(html, &format!("{css}{more}}}"))[0].clone();
+    let html = "<main><p>a</main>";
+    assert_eq!(one(html, "height:50%"), "fill@0,0,400,100");
+    assert_eq!(one(html, "min-height:100%"), "fill@0,0,400,200");
+    assert_eq!(one(html, "height:300px;max-height:25%"), "fill@0,0,400,50");
+    assert_eq!(one(html, "height:calc(100% - 20px);padding:5px"), "fill@0,0,400,190");
+    assert_eq!(one(html, "height:50%;padding:5px;box-sizing:border-box"), "fill@0,0,400,100");
+    for display in ["float:left", "display:inline-block", "display:flex", "position:absolute} main{position:relative"] {
+        assert!(one(html, &format!("height:50%;{display}")).ends_with(",100"), "{display}");
+    }
+    // Without a height around it, they mean nothing.
+    assert_eq!(one("<div><p>a</div>", "height:50%"), "fill@0,0,400,20");
+    assert_eq!(one("<main><div><p>a</div></main>", "min-height:50%"), "fill@0,0,400,20");
+    // The window has one, which is 500 pixels high here.
+    assert_eq!(one("<p>a", "height:50%} html,body{height:100%"), "fill@0,0,400,250");
+    assert_eq!(layout("a", "html{height:100%}", 400.0).1.height, 500.0);
+    let image = format!("<main><img {IMAGE}></main>");
+    assert_eq!(plain(&image, "main{height:100px} img{display:block;height:50%}"), ["image@0,0,100,50"]);
+    // The margin of the child still collapses with that of its parent.
+    assert_eq!(plain(html, "main{height:100px;background:red} p{margin:10px 0}"), ["fill@0,10,400,100", "a@0,10"]);
+}
+
+#[test]
+fn boxes_that_would_scroll_show_everything() {
+    let html = "<main><p>a<br>b<br>c</main>";
+    let clipped = |css: &str| {
+        let (_, layout) = layout(html, &format!("{PLAIN} p{{margin:0}} {css}"), 400.0);
+        // Items that are cut off completely are dropped.
+        let is_whole = |i: &&Item| layout.clip(i).is_none_or(|c| c.y + c.h >= i.rect.y + i.rect.h);
+        3 - layout.items.iter().filter(is_whole).count()
+    };
+    // The overflow of the page is that of the window.
+    assert_eq!(clipped("html,body{height:5%;overflow:hidden}"), 0);
+    assert_eq!(clipped("html,body{height:100%} main{display:block;height:5%;overflow:auto}"), 0);
+    let column = "body{display:flex;flex-direction:column;height:30px}";
+    assert_eq!(clipped(&format!("{column} main{{flex:1;overflow:auto}}")), 0);
+    assert_eq!(clipped("html,body{height:5%} body{display:flex} main{overflow:auto}"), 0);
+    // This is meant to be cut off.
+    assert_eq!(clipped("html,body{height:100%} main{display:block;height:5%;overflow:hidden}"), 2);
+}
+
+#[test]
+fn flex_columns_share_their_height() {
+    let css = "main{display:flex;flex-direction:column;height:200px} p{margin:0;background:red} ";
+    let fills = |html: &str, more: &str| {
+        let items = plain(html, &format!("{css}{more}"));
+        items.into_iter().filter(|i| i.starts_with("fill")).collect::<Vec<_>>()
+    };
+    let two = "<main><p>a</p><p id=x>b</p></main>";
+    assert_eq!(fills(two, "#x{flex:1}"), ["fill@0,0,400,20", "fill@0,20,400,180"]);
+    assert_eq!(fills(two, "p{flex:1} main{gap:10px}"), ["fill@0,0,400,95", "fill@0,105,400,95"]);
+    assert_eq!(fills(two, "#x{flex:1;max-height:50px}"), ["fill@0,0,400,20", "fill@0,20,400,50"]);
+    assert_eq!(fills(two, "p{height:150px}"), ["fill@0,0,400,100", "fill@0,100,400,100"]);
+    assert_eq!(fills(two, "#x{margin-top:auto}"), ["fill@0,0,400,20", "fill@0,180,400,20"]);
+    assert_eq!(fills(two, "main{height:auto;min-height:100px} #x{flex:1}")[1], "fill@0,20,400,80");
+    let tops = |justify: &str| {
+        let boxes = fills(two, &format!("main{{justify-content:{justify}}}"));
+        boxes.iter().map(|f| f.split(',').nth(1).unwrap().parse::<i32>().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(tops("center"), [80, 100]);
+    assert_eq!(tops("flex-end"), [160, 180]);
+    assert_eq!(tops("space-between"), [0, 180]);
+    assert_eq!(tops("space-around"), [40, 140]);
+    assert_eq!(tops("center;height:10px"), [0, 20], "nothing goes above the top");
+    // Reversed columns start at the bottom.
+    assert_eq!(tops("flex-start;flex-direction:column-reverse"), [160, 180]);
+    assert_eq!(tops("start;flex-direction:column-reverse"), [0, 20]);
+    // What is inside gets to know the height: another column, and a percentage.
+    let inner = "<main><div><p>a</div></main>";
+    assert_eq!(fills(inner, "div{flex:1;display:flex;align-items:center}"), ["fill@0,90,10,20"]);
+    assert_eq!(fills(inner, "div{flex:1} p{height:50%}"), ["fill@0,0,400,100"]);
+    // The same in a row whose height comes from one of its items.
+    let row = "main{flex-direction:row;height:auto} div{display:flex;flex-direction:column;justify-content:flex-end}";
+    let items = fills("<main><div><p>a</p></div><p id=x>b</p></main>", &format!("{row} #x{{height:100px}}"));
+    assert_eq!(items[0], "fill@0,80,10,20");
+    // Positioned elements at its bottom move along.
+    let bottom = "div{flex:1;position:relative} p{position:absolute;bottom:0;width:50px}";
+    assert_eq!(fills("<main><div>c<p>a</div></main>", bottom), ["fill@0,180,50,20"]);
+}
+
+/// Each level asks for the heights of those inside twice.
+#[test]
+fn nested_flex_boxes_take_little_time() {
+    let start = std::time::Instant::now();
+    for css in [
+        "div{display:flex;flex-direction:column;flex:1;min-height:1px} body{display:flex;height:900px}",
+        "div{display:flex;height:50%} b{height:900px}",
+        "div{display:flex;flex-wrap:wrap;min-height:50%} b{height:10px}",
+        "div{display:flex} div>div{flex-direction:column} div>div>div{flex-direction:row} b{height:10px}",
+    ] {
+        layout(&"<div><b>x</b>".repeat(95), css, 500.0);
+    }
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
+fn positioned_elements_are_on_top() {
+    let css = "p{margin:0;height:20px} .r{position:relative} .b{margin-top:-10px}";
+    let order = |html: &str| joined(html, css);
+    assert_eq!(order("<p class=r>a<p class=b>b"), "b|a");
+    assert_eq!(order("<p>a<p class='r b'>b<p class=b>c"), "a|c|b");
+    assert_eq!(order("<p>a <b class=r>b</b> c<p>d"), "a|c|d|b");
+    // In their own order, unless they have a z-index.
+    assert_eq!(order("<p class=r>a<p class='r b'>b"), "a|b");
+    assert_eq!(order("<p class=r style=z-index:1>a<p class='r b'>b"), "b|a");
+    assert_eq!(order("<p class=r style=z-index:0.5>a<p class='r b'>b"), "a|b", "not valid");
+    assert_eq!(order("<p style=z-index:1>a<p>b"), "a|b", "not positioned");
+    assert_eq!(order("<p class=r style=z-index:-1>a<p>b"), "a|b");
+    // It only counts inside of the closest one that has one.
+    let inner = "<p class=r style=z-index:INDEX><b class=r style=z-index:9>a</b><p class='r b'>b";
+    assert_eq!(
+        (order(&inner.replace("INDEX", "0")), order(&inner.replace("INDEX", "auto"))),
+        ("a|b".into(), "b|a".into())
+    );
+    // Below the contents of what it is in, but above the background.
+    let below =
+        plain("<p>a<i>b", "p{margin:0;position:relative;z-index:0;background:red} i{position:absolute;z-index:-1}");
+    assert!(below[0].starts_with("fill") && below[1].starts_with("b@") && below[2].starts_with("a@"), "{below:?}");
+    // Selected text keeps the order of the page, and clicks reach what is on top.
+    let (doc, layout) = layout("<p>a <b class=r>b</b> c<p>d", css, 300.0);
+    assert_eq!(crate::selection::Selection::all(&layout).unwrap().text(&layout, &doc), "a b c\nd");
+    let hit = layout.hit(28.0, 18.0).unwrap();
+    assert!(doc.ancestors(hit).any(|n| doc.tag(n) == "b"), "{}", doc.tag(hit));
+    // Offsets also work inside of lines, and for other kinds of boxes.
+    let moved = "b{position:relative;left:5px;top:3px;font-weight:400}";
+    assert_eq!(plain("a<b>b</b>", moved), ["a@0,0", "b@15,3"]);
+    assert_eq!(plain("a<b>b</b>", &format!("{moved} b{{display:inline-block}}")), ["a@0,0", "b@15,3"]);
+    assert_eq!(plain("<b>b</b>", &format!("{moved} b{{float:left}}")), ["b@5,3"]);
+}
+
+#[test]
+fn positioned_elements_without_offsets_stay_in_place() {
+    let css = "i{position:absolute} p{margin:0;width:200px}";
+    let at = |html: &str| plain(html, css).pop().unwrap();
+    assert_eq!(at("<p>aaaa <i>x</i>b"), "x@44,0");
+    assert_eq!(at("<p>a<br>aaaa<i>x</i>"), "x@39,20");
+    assert_eq!(at("<p><i>x</i>aaaa"), "x@0,0");
+    assert_eq!(at("<p style=text-align:center><i>x</i>"), "x@100,0");
+    assert_eq!(at("<p style=width:60px>aaaa <i>x</i>bbbbb"), "x@44,0");
+    assert_eq!(at("<p>a <i style=top:50px>x</i>b"), "x@15,50");
+    assert_eq!(at("<p>a <i style=left:50px>x</i>b"), "x@50,0");
+    assert_eq!(at("<p>a <b style=display:inline-block>b <i>x</i></b>"), "x@32,0");
+    // Blocks go below the line that they would have ended.
+    assert_eq!(at("<p>aaaa <i style=display:block;margin:5px>x</i>b"), "x@5,25");
+    assert_eq!(at("<p>a<p><i style=display:block>x</i>b"), "x@0,20");
+    let right = plain("<p dir=rtl>אב<i>x</i>", css);
+    let x = |item: &String| item.split(['@', ',']).nth(1).unwrap().parse::<i32>().unwrap();
+    assert!((x(&right[0]) - x(&right[1]) - 9).abs() <= 1, "{right:?}");
+}
+
+#[test]
+fn line_heights_follow_the_font() {
+    // 0.928 + 0.236 em, each in whole pixels.
+    for (size, height) in [(16, 19), (13, 15), (32, 38), (100, 117)] {
+        let css = format!("body{{margin:0}} div{{font-size:{size}px}}");
+        assert_eq!(layout("<div>a</div>", &css, 400.0).1.height, height as f32, "{size}");
+    }
+    let (_, page) = layout("<p>a", "body,p{margin:0} p{line-height:30px}", 400.0);
+    assert_eq!((page.height, page.items[0].rect.y, page.items[0].rect.h), (30.0, 5.0, 19.0));
+}
+
+#[test]
+fn justified_text() {
+    let (doc, page) = layout("<p>aa bb cc&nbsp;dd ee<br>ff gg<p>hh", "p{width:100px;text-align:justify}", 400.0);
+    let mut fonts = Fonts::default();
+    let lines: Vec<_> = page.items.iter().map(|i| (i.rect.w, i.run(&doc, &mut fonts).unwrap())).collect();
+    let texts: Vec<_> = lines.iter().map(|(_, run)| run.text).collect();
+    assert_eq!(texts, ["aa bb cc\u{a0}dd", "ee", "ff gg", "hh"]);
+    for (i, (width, run)) in lines.into_iter().enumerate() {
+        // Full lines fill the width, the others do not.
+        assert_eq!(((width - 100.0).abs() < 0.01, run.spacing > 0.0), (i == 0, i == 0), "{i}");
+        assert!((fonts.run_width(run) - width).abs() < 0.01);
+        let end = run.text.len();
+        assert!((fonts.x_of(run, end) - width).abs() < 0.01 && fonts.offset_at(run, width) == end);
+    }
+    let css = "p{margin:0;width:100px;text-align:justify} b{font-weight:400}";
+    let parts = plain("<p>aa <b>bb</b> cc dd ee", css);
+    assert_eq!(parts, ["aa@0,0", "bb@27,0", "cc dd@55,0", "ee@0,20"]);
+    assert_eq!(plain("<p>aaaaaaaaa bb", css), ["aaaaaaaaa@0,0", "bb@0,20"]);
+}
+
+#[test]
+fn boxes_are_exactly_as_wide_as_their_contents() {
+    let mut fonts = Fonts::default();
+    for text in ["a", "some words, and more", "iiii W.", "日本 b"] {
+        let width = fonts.width(Face::REGULAR, 16.0, text);
+        for css in ["float:left", "display:inline-block", "position:absolute", "display:table;border-spacing:0"] {
+            let (_, page) = layout(&format!("<p>{text}"), &format!("p{{background:red;{css}}}"), 900.0);
+            let fill = page.items.iter().find(|i| matches!(i.kind, ItemKind::Fill(_))).unwrap();
+            assert!((fill.rect.w - width).abs() < 0.01, "{text} {css}: {} {width}", fill.rect.w);
+            // It still fits on one line.
+            assert!(fill.rect.h < 40.0, "{text} {css}");
+        }
+    }
+    // The ends of inline elements belong to the last word.
+    let items = plain("<table width=1><tr><td><b>a wwww</b></table>", "b{padding:0 20px}");
+    assert_eq!(items.len(), 2, "{items:?}");
 }

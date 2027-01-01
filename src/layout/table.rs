@@ -5,7 +5,7 @@ use super::measure::Extent;
 use super::{Layouter, Mark};
 use crate::canvas::Rect;
 use crate::dom::NodeId;
-use crate::style::{Display, Style, Vertical};
+use crate::style::{Display, Space, Style, Vertical};
 
 /// What is in a cell.
 #[derive(Clone)]
@@ -80,6 +80,8 @@ impl Layouter<'_> {
         }
 
         let is_rtl = style.rtl;
+        // The heights of rows are only known in the end.
+        let space = Space { width: flow.width, height: None };
         let mut tops = vec![flow.y + spacing; grid.rows.len() + 1];
         let mut placed: Vec<Placed> = Vec::with_capacity(grid.cells.len());
         // Bottoms of cells by the last row they cover.
@@ -99,7 +101,8 @@ impl Layouter<'_> {
                     Contents::Element(node) => {
                         self.add_anchor(*node, top);
                         let from = self.mark();
-                        let height = self.place_box(*node, self.styles.get(*node), (left, top), width, flow.width);
+                        let style = self.styles.get(*node);
+                        let height = self.place_box(*node, style, (left, top), width, space, None);
                         let rect = Rect::new(left, top, width, height);
                         placed.push(Placed { node: *node, end_row: index + cell.rows, from, to: self.mark(), rect });
                         height
@@ -107,7 +110,7 @@ impl Layouter<'_> {
                     Contents::Loose(nodes) => {
                         let style = row.node.map_or(style, |row| self.styles.get(row));
                         let mut inner = Flow::new(left, top, width);
-                        (inner.strut, inner.rtl) = (style.line_extent(), style.rtl);
+                        (inner.strut, inner.rtl) = (self.line_extent(style), style.rtl);
                         self.nodes(&mut inner, nodes.iter().copied());
                         self.finish_flow(&mut inner);
                         inner.y - top
@@ -116,7 +119,8 @@ impl Layouter<'_> {
                 spanning.push((index + cell.rows - 1, top + height));
             }
             let row_style = row.node.map(|node| self.styles.get(node));
-            let mut bottom = top + row_style.map_or(0.0, |s| s.outer_height(0.0, 0.0));
+            let nothing = Space { width: 0.0, height: None };
+            let mut bottom = top + row_style.map_or(0.0, |s| s.outer_height(0.0, nothing));
             spanning.retain(|(last_row, cell_bottom)| {
                 if *last_row == index {
                     bottom = bottom.max(*cell_bottom);

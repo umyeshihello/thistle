@@ -5,7 +5,7 @@ use super::{Gap, ItemKind, Layouter};
 use crate::canvas::{Color, Rect, TRANSPARENT};
 use crate::dom::NodeId;
 use crate::images::{ImageId, view_box_ratio};
-use crate::style::{Fit, Length, Style};
+use crate::style::{Fit, Length, Space, Style};
 
 /// An image inside of an item, which can be smaller, larger or repeated.
 #[derive(Clone, Copy, Debug)]
@@ -72,11 +72,11 @@ impl Layouter<'_> {
 
     /// The size without border and padding. Percentages count as `auto` if the
     /// container is not known.
-    pub(super) fn image_size(&mut self, style: &Style, image: &Replaced, container: Option<f32>) -> (f32, f32) {
+    pub(super) fn image_size(&mut self, style: &Style, image: &Replaced, container: Option<Space>) -> (f32, f32) {
         let known = |length: &Length| container.is_some() || length.fraction == 0.0;
-        let space = container.unwrap_or(0.0);
-        let frame = style.frame_width(space);
-        let across = |length: Option<Length>| Some(style.outer_width(length.filter(known)?, space) - frame);
+        let space = container.unwrap_or(Space { width: 0.0, height: None });
+        let frame = style.frame_width(space.width);
+        let across = |length: Option<Length>| Some(style.outer_width(length.filter(known)?, space.width) - frame);
         let (width, height) = (across(style.width), self.fixed_height(style, style.height, space));
         if let Some(id) = image.image.filter(|_| image.natural.is_none() && (width.is_none() || height.is_none())) {
             self.images.guess(id, image.ratio);
@@ -90,7 +90,8 @@ impl Layouter<'_> {
                 // An SVG image without a size takes all the space there is.
                 let natural = image.natural.unwrap_or(match (image.image, image.ratio, container) {
                     (None, Some(ratio), Some(container)) => {
-                        ((container - frame).max(0.0), (container - frame).max(0.0) / ratio)
+                        let width = (container.width - frame).max(0.0);
+                        (width, width / ratio)
                     }
                     (None, ..) => (300.0 * scale, 150.0 * scale),
                     _ => (0.0, 0.0),
@@ -111,27 +112,28 @@ impl Layouter<'_> {
         (w, h)
     }
 
-    /// A height without border and padding, if it does not depend on others.
-    fn fixed_height(&self, style: &Style, height: Option<Length>, container: f32) -> Option<f32> {
-        let frame = if style.border_box { style.frame_height(container) } else { 0.0 };
-        Some((height?.fixed()? - frame).max(0.0))
+    /// A height without border and padding, if it is known.
+    fn fixed_height(&self, style: &Style, height: Option<Length>, space: Space) -> Option<f32> {
+        Some(style.resolve_height(height, space)? - style.frame_height(space.width))
     }
 
-    fn clamp_image_height(&self, style: &Style, height: f32, container: f32) -> f32 {
-        let limit = |limit| self.fixed_height(style, limit, container);
+    fn clamp_image_height(&self, style: &Style, height: f32, space: Space) -> f32 {
+        let limit = |limit| self.fixed_height(style, limit, space);
         height.min(limit(style.max_height).unwrap_or(f32::MAX)).max(limit(style.min_height).unwrap_or(0.0))
     }
 
     /// The width of a box, including the frame, that `width: auto` leads to
     /// outside of the normal flow.
-    pub(super) fn auto_width(&mut self, id: NodeId, style: &Style, available: f32, container: f32) -> f32 {
+    pub(super) fn auto_width(&mut self, id: NodeId, style: &Style, available: f32, space: Space) -> f32 {
         match self.image(id) {
-            Some(image) => self.image_size(style, &image, Some(container)).0 + style.frame_width(container),
+            Some(image) => self.image_size(style, &image, Some(space)).0 + style.frame_width(space.width),
             None => self.shrink_to_fit(id, available),
         }
     }
 
-    /// Lays out an image in a box of a given width and returns its height.
+    /// Lays out an image in a box of a given width, and maybe height, and
+    /// returns its height.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place_image(
         &mut self,
         id: NodeId,
@@ -139,16 +141,21 @@ impl Layouter<'_> {
         image: Replaced,
         (x, y): (f32, f32),
         width: f32,
-        container: f32,
+        space: Space,
+        height: Option<f32>,
     ) -> f32 {
+        let container = space.width;
         let from = self.mark();
         let start = self.begin_box(id, style);
         let w = (width - style.frame_width(container)).max(0.0);
-        let height = match (self.fixed_height(style, style.height, container), image.ratio) {
-            (None, Some(ratio)) => w / ratio,
-            _ => self.image_size(style, &image, Some(container)).1,
+        let h = match (height, self.fixed_height(style, style.height, space), image.ratio) {
+            (Some(height), ..) => (height - style.frame_height(container)).max(0.0),
+            (_, None, Some(ratio)) => self.clamp_image_height(style, w / ratio, space),
+            _ => {
+                let height = self.image_size(style, &image, Some(space)).1;
+                self.clamp_image_height(style, height, space)
+            }
         };
-        let h = self.clamp_image_height(style, height, container);
         let area = Rect::new(x + style.frame(3, container), y + style.frame(0, container), w, h);
         if !style.is_hidden() {
             let svg = |layouter: &mut Self| layouter.images.for_svg(layouter.doc, layouter.styles, id, (w, h));

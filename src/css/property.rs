@@ -349,8 +349,8 @@ impl Property {
             Token::Number(0.0) if has(LENGTH) => Some(Value::Length(0.0, Unit::Px)),
             Token::Percentage(n) if has(PERCENT) && in_range(n) => Some(Value::Length(n, Unit::Percent)),
             Token::Dimension(n, unit) if has(LENGTH) && in_range(n) => length(n, &unit),
-            Token::Function(name) if has(LENGTH) && is_calc(&name) => match calc(tokens.take_block(')'), 0)? {
-                Calc::Length(sum) => Some(Value::Calc(Box::new(sum))),
+            Token::Function(name) if has(LENGTH | NUMBER) && is_calc(&name) => match calc(tokens.take_block(')'), 0)? {
+                Calc::Length(sum) => has(LENGTH).then(|| Value::Calc(Box::new(sum))),
                 Calc::Number(n) => has(NUMBER).then_some(Value::Number(n)),
             },
             token if has(COLOR) => color::parse(&token, tokens).map(Value::Color),

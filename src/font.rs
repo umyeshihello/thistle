@@ -9,8 +9,8 @@ pub use glyph::Glyph;
 use glyph::Synthetic;
 pub use harfrust::Font;
 use harfrust::{Buffer, GlyphId, ShapePlan};
-pub use shape::Context;
-use shape::{QuickHasher, Shaped, is_complex};
+pub use shape::{Context, QuickHasher};
+use shape::{Shaped, is_complex};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
@@ -57,12 +57,16 @@ impl Face {
     }
 }
 
-/// Distance from the top of a line of text to its baseline, in ems.
-pub const ASCENT: f32 = 0.98;
-pub const DESCENT: f32 = 0.29;
+/// How far the bundled fonts reach above and below the baseline, in ems. For
+/// text that is not part of a page.
+pub const ASCENT: f32 = 0.928;
+pub const DESCENT: f32 = 0.236;
 
 const MAX_CACHED_BYTES: usize = 2 << 20;
 const TAB_WIDTH: f32 = 8.0;
+const NO_BREAK_SPACE: char = '\u{a0}';
+/// Damaged fonts can claim to be of any height, in ems.
+const MAX_EXTENT: f32 = 10.0;
 /// Numbers of web fonts start here, those of others at 0.
 const WEB: u16 = 0x8000;
 
@@ -81,6 +85,16 @@ impl Instance {
         Instance { font, units_per_em, synthetic, plans: Vec::new() }
     }
 
+    /// In ems.
+    fn metrics(&self) -> Metrics {
+        let Some(line) = self.font.metrics().h_line() else {
+            return Metrics { ascent: ASCENT, descent: DESCENT, gap: 0.0 };
+        };
+        let [ascent, descent, gap] = [line.ascender, -line.descender, line.line_gap]
+            .map(|n| (n.to_f32() / self.units_per_em).clamp(0.0, MAX_EXTENT));
+        Metrics { ascent, descent, gap }
+    }
+
     fn glyph(&self, c: char) -> Option<u16> {
         let glyph = self.font.charmap().map_unicode(c)?;
         u16::try_from(glyph.to_u32()).ok().filter(|g| *g != 0)
@@ -89,6 +103,30 @@ impl Instance {
     /// In ems.
     fn advance(&self, glyph: u16) -> f32 {
         self.font.glyph_metrics().h_advance(GlyphId::from(glyph)) / self.units_per_em
+    }
+}
+
+/// How far a font reaches above and below the baseline, and how much space it
+/// wants between lines.
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub gap: f32,
+}
+
+impl Metrics {
+    /// From ems to pixels. Like in other browsers, these are whole ones.
+    fn scaled(self, size: f32) -> Metrics {
+        // Much faster than `round`, and the same for these numbers.
+        let [ascent, descent, gap] = [self.ascent, self.descent, self.gap].map(|n| (n * size + 0.5) as u32 as f32);
+        Metrics { ascent, descent, gap }
+    }
+
+    /// The extent of a line with `line-height: normal`.
+    pub fn line_extent(self) -> (f32, f32) {
+        let above = (self.gap / 2.0).floor();
+        (self.ascent + above, self.descent + self.gap - above)
     }
 }
 
@@ -119,10 +157,18 @@ pub struct Run<'a> {
     pub size: f32,
     pub rtl: bool,
     pub context: Context,
+    /// Added to each space of justified text, in ems.
+    pub spacing: f32,
 }
 
 type Table<K, V> = HashMap<K, V, BuildHasherDefault<QuickHasher>>;
-type Ascii = [Option<Found>; 128];
+
+/// The ASCII characters of a face.
+struct Ascii {
+    found: [Option<Found>; 128],
+    /// In ems. Not a number for what has not been looked up.
+    advances: [f32; 128],
+}
 
 pub struct Fonts {
     /// The bundled fonts, followed by the system fonts opened so far.
@@ -132,6 +178,10 @@ pub struct Fonts {
     /// the common case fast.
     ascii: Vec<Option<Box<Ascii>>>,
     others: Table<(Face, char), Found>,
+    /// By the number of the face, in ems.
+    metrics: Vec<Option<Metrics>>,
+    /// The last one that was asked for, in pixels.
+    last_metrics: (Face, f32, Metrics),
     shaped: Table<u64, Rc<Shaped>>,
     buffer: Buffer,
     /// System fonts not opened yet, best last. `None` until first needed.
@@ -151,6 +201,8 @@ impl Default for Fonts {
             web: WebFonts::default(),
             ascii: Vec::new(),
             others: Table::default(),
+            metrics: Vec::new(),
+            last_metrics: (Face::REGULAR, 0.0, Metrics { ascent: 0.0, descent: 0.0, gap: 0.0 }),
             shaped: Table::default(),
             buffer: Buffer::new(),
             candidates: None,
@@ -161,6 +213,45 @@ impl Default for Fonts {
 }
 
 impl Fonts {
+    /// The extents of the first font of a face, in pixels. Lines are made for
+    /// this one, whichever ones their text needs.
+    pub fn metrics(&mut self, face: Face, size: f32) -> Metrics {
+        if (self.last_metrics.0, self.last_metrics.1) != (face, size) {
+            self.last_metrics = (face, size, self.metrics_in_ems(face).scaled(size));
+        }
+        self.last_metrics.2
+    }
+
+    fn metrics_in_ems(&mut self, face: Face) -> Metrics {
+        let index = face.index();
+        if let Some(Some(known)) = self.metrics.get(index) {
+            return *known;
+        }
+        let web = if face.web > 0 { self.web.first(face.web) } else { None };
+        let metrics = self.instance_mut(web.map_or(face.base as u16, |font| WEB + font)).metrics();
+        if self.metrics.len() <= index {
+            self.metrics.resize(index + 1, None);
+        }
+        self.metrics[index] = Some(metrics);
+        metrics
+    }
+
+    /// The extent of a line with `line-height: normal` and some text, which can
+    /// need other fonts that are taller (CSS 2 section 10.8.1).
+    pub fn line_extent(&mut self, face: Face, size: f32, text: &str) -> (f32, f32) {
+        let mut extent = self.metrics(face, size).line_extent();
+        let mut last = None;
+        for c in text.chars().filter(|c| !is_invisible(*c)) {
+            let font = self.find(face, c).font;
+            if last != Some(font) {
+                last = Some(font);
+                let (ascent, descent) = self.instance_mut(font).metrics().scaled(size).line_extent();
+                extent = (extent.0.max(ascent), extent.1.max(descent));
+            }
+        }
+        extent
+    }
+
     /// The advance width of a character by itself, in ems.
     pub fn advance(&mut self, face: Face, c: char) -> f32 {
         self.find(face, c).advance
@@ -170,14 +261,29 @@ impl Fonts {
     pub fn width(&mut self, face: Face, size: f32, text: &str) -> f32 {
         let mut width = 0.0;
         for (range, rtl) in split_directions(text) {
-            width += self.run_width(Run { text: &text[range], face, size, rtl, context: Context::default() });
+            width +=
+                self.run_width(Run { text: &text[range], face, size, rtl, context: Context::default(), spacing: 0.0 });
         }
         width
     }
 
+    /// The same run, with its spaces widened so that it fills a width.
+    pub fn justified<'a>(&mut self, run: Run<'a>, width: f32) -> Run<'a> {
+        let count = spaces(run.text);
+        let spacing = (width - self.run_width(run)) / (count.max(1) as f32 * run.size);
+        // Anything smaller is only a rounding error.
+        if count > 0 && spacing > 1e-4 { Run { spacing, ..run } } else { run }
+    }
+
     pub fn run_width(&mut self, run: Run) -> f32 {
         let mut width = 0.0;
-        if run.face.web == 0 && run.text.is_ascii() {
+        if run.face.web == 0 && run.spacing == 0.0 && run.text.is_ascii() {
+            if let Some(Some(table)) = self.ascii.get(run.face.index()) {
+                let known: f32 = run.text.bytes().map(|b| table.advances[usize::from(b & 127)]).sum();
+                if !known.is_nan() {
+                    return known * run.size;
+                }
+            }
             run.text.chars().for_each(|c| width += self.find(run.face, c).advance);
             return width * run.size;
         }
@@ -239,7 +345,7 @@ impl Fonts {
                 }
             }
             if let Some(separator) = separator
-                && !visit(start + body.len(), self.find(run.face, separator).advance)
+                && !visit(start + body.len(), self.separator(run, separator))
             {
                 return;
             }
@@ -252,16 +358,21 @@ impl Fonts {
             let mut x = 0.0;
             for (start, word, separator) in words(run.text) {
                 x += self.place_word(run, start, word, x, out);
-                x += separator.map_or(0.0, |c| self.find(run.face, c).advance);
+                x += separator.map_or(0.0, |c| self.separator(run, c));
             }
             return;
         }
         // From the left, so the last word comes first.
         let mut x = 0.0;
         for (start, word, separator) in words(run.text).collect::<Vec<_>>().into_iter().rev() {
-            x += separator.map_or(0.0, |c| self.find(run.face, c).advance);
+            x += separator.map_or(0.0, |c| self.separator(run, c));
             x += self.place_word(run, start, word, x, out);
         }
+    }
+
+    /// The width of what is between two words, in ems.
+    fn separator(&mut self, run: Run, c: char) -> f32 {
+        self.find(run.face, c).advance + if c == '\t' { 0.0 } else { run.spacing }
     }
 
     /// Returns the width.
@@ -303,7 +414,7 @@ impl Fonts {
     fn find(&mut self, face: Face, c: char) -> Found {
         if c.is_ascii() {
             let known = self.ascii.get(face.index()).and_then(Option::as_ref);
-            if let Some(found) = known.and_then(|table| table[c as usize]) {
+            if let Some(found) = known.and_then(|table| table.found[c as usize]) {
                 return found;
             }
         } else if let Some(found) = self.others.get(&(face, c)) {
@@ -320,7 +431,9 @@ impl Fonts {
             if self.ascii.len() <= face.index() {
                 self.ascii.resize_with(face.index() + 1, || None);
             }
-            self.ascii[face.index()].get_or_insert_with(|| Box::new([None; 128]))[c as usize] = Some(found);
+            let empty = || Box::new(Ascii { found: [None; 128], advances: [f32::NAN; 128] });
+            let table = self.ascii[face.index()].get_or_insert_with(empty);
+            (table.found[c as usize], table.advances[c as usize]) = (Some(found), advance);
         } else {
             self.others.insert((face, c), found);
         }
@@ -398,6 +511,8 @@ impl Fonts {
         self.ascii.truncate(BUNDLED.len());
         self.others.retain(|(face, _), _| face.web == 0);
         self.shaped.clear();
+        self.metrics.truncate(BUNDLED.len());
+        self.last_metrics.1 = 0.0;
     }
 }
 
@@ -418,12 +533,17 @@ fn word_context(run: Run, start: usize, word: &str) -> Context {
 /// Words with where they start, and the space or tab after them.
 fn words(text: &str) -> impl Iterator<Item = (usize, &str, Option<char>)> {
     let mut start = 0;
-    text.split_inclusive([' ', '\t']).map(move |word| {
+    text.split_inclusive([' ', '\t', NO_BREAK_SPACE]).map(move |word| {
         let at = start;
         start += word.len();
-        let separator = word.chars().next_back().filter(|c| matches!(c, ' ' | '\t'));
-        (at, &word[..word.len() - usize::from(separator.is_some())], separator)
+        let separator = word.chars().next_back().filter(|c| matches!(c, ' ' | '\t' | &NO_BREAK_SPACE));
+        (at, &word[..word.len() - separator.map_or(0, char::len_utf8)], separator)
     })
+}
+
+/// How many spaces of a text get wider when it is justified.
+pub fn spaces(text: &str) -> usize {
+    text.chars().filter(|c| matches!(c, ' ' | &NO_BREAK_SPACE)).count()
 }
 
 /// Splits text where its letters change direction, without looking any closer.

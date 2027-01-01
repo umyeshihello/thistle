@@ -1,6 +1,5 @@
 //! Selecting text on a page.
 
-use crate::bidi;
 use crate::dom::{Document, Span};
 use crate::editor::word_at;
 use crate::font::Fonts;
@@ -43,8 +42,8 @@ impl Position {
         // The line comes first, then what is closest on it.
         let closest = spans(layout).min_by(|a, b| key(a.1).partial_cmp(&key(b.1)).unwrap_or(std::cmp::Ordering::Equal));
         let (index, item, span) = closest?;
-        let ItemKind::Text { face, size, rtl, .. } = item.kind else { return None };
-        let offset = fonts.offset_at(bidi::run(doc, item.node, span, face, size, rtl), x - item.rect.x);
+        let run = item.run(doc, fonts)?;
+        let offset = fonts.offset_at(run, x - item.rect.x);
         Some(Position { item: index, offset: span.start + offset as u32 })
     }
 }

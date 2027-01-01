@@ -1,7 +1,7 @@
 use super::*;
 
 fn run(text: &str, rtl: bool) -> Run<'_> {
-    Run { text, face: Face::REGULAR, size: 10.0, rtl, context: Context::default() }
+    Run { text, face: Face::REGULAR, size: 10.0, rtl, context: Context::default(), spacing: 0.0 }
 }
 
 /// The glyphs of some text from left to right.

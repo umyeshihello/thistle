@@ -1,7 +1,7 @@
 //! Drawing the page and the browser's own interface.
 
 use super::{BUTTON, Browser, Focus, TOOLBAR, control_field};
-use crate::bidi::{self, Line};
+use crate::bidi::Line;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::field::Colors;
 use crate::font::{ASCENT, DESCENT, Face, Fonts};
@@ -63,16 +63,15 @@ impl Browser {
         let offset = view.y - self.page.scroll;
         // Text can stick out of its box a little.
         let seen = view.intersect(part.inset(-MARGIN * self.scale));
-        for (i, item) in layout.items.iter().enumerate() {
+        for (i, item) in layout.painted() {
             let y = item.rect.y + offset;
             if y < seen.y + seen.h && y + item.rect.h > seen.y {
                 let rect = Rect { y, ..item.rect };
                 let clip = layout.clip(item).map_or(view, |c| view.intersect(Rect { y: c.y + offset, ..c }));
                 canvas.set_clip(clip);
                 if let Some(range) = self.selection.and_then(|s| s.range_in(i, item))
-                    && let ItemKind::Text { text: Text::Document(span), size, face, rtl, .. } = item.kind
+                    && let Some(run) = item.run(&self.page.doc, &mut self.fonts)
                 {
-                    let run = bidi::run(&self.page.doc, item.node, span, face, size, rtl);
                     let (left, w) = self.fonts.extent(run, range);
                     canvas.fill(Rect { x: rect.x + left, w, ..rect }, SELECTION);
                 }
@@ -151,12 +150,13 @@ fn draw_item(
         }
         ItemKind::Fill(color) => canvas.fill(rect, color),
         ItemKind::Border { width, color } => canvas.border(rect, width, color),
-        ItemKind::Text { text, size, color, face, rtl, underline, strike } => {
-            let baseline = rect.y + ASCENT * size;
+        ItemKind::Text { text, size, color, face, rtl, underline, strike, .. } => {
+            let baseline = rect.y + fonts.metrics(face, size).ascent;
             match text {
-                Text::Document(span) | Text::Generated(span) => {
-                    let run = bidi::run(&page.doc, item.node, span, face, size, rtl);
-                    canvas.run(fonts, (rect.x, baseline), color, run);
+                Text::Document(_) | Text::Generated(_) => {
+                    if let Some(run) = item.run(&page.doc, fonts) {
+                        canvas.run(fonts, (rect.x, baseline), color, run);
+                    }
                 }
                 Text::Static(text) => canvas.text(fonts, (rect.x, baseline), face, size, color, text),
                 Text::Number(number) => {

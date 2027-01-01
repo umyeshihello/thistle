@@ -39,7 +39,7 @@ pub fn is_rtl(c: char) -> bool {
 /// Whether there is anything in a text that is not simply left to right.
 pub fn has_rtl(text: &str) -> bool {
     // In UTF-8, everything below U+0580 starts with a smaller byte than this.
-    text.bytes().any(|b| b >= 0xd6) && text.chars().any(is_rtl)
+    !text.is_ascii() && text.bytes().any(|b| b >= 0xd6) && text.chars().any(is_rtl)
 }
 
 /// The direction of the first letter, which `dir=auto` stands for.
@@ -109,7 +109,7 @@ impl<'a> Line<'a> {
     pub fn new(fonts: &mut Fonts, face: Face, size: f32, text: &'a str, rtl: bool) -> Line<'a> {
         let mut line = Line { text, face, size, parts: Vec::new(), width: 0.0 };
         let part = |fonts: &mut Fonts, range: Range<usize>, rtl: bool| {
-            let run = Run { text: &text[range.clone()], face, size, rtl, context: Context::default() };
+            let run = Run { text: &text[range.clone()], face, size, rtl, context: Context::default(), spacing: 0.0 };
             Part { range, rtl, x: 0.0, width: fonts.run_width(run) }
         };
         if !rtl && !has_rtl(text) {
@@ -133,7 +133,7 @@ impl<'a> Line<'a> {
 
     fn run(&self, part: &Part) -> Run<'a> {
         let text = &self.text[part.range.clone()];
-        Run { text, face: self.face, size: self.size, rtl: part.rtl, context: Context::default() }
+        Run { text, face: self.face, size: self.size, rtl: part.rtl, context: Context::default(), spacing: 0.0 }
     }
 
     /// The parts that go in one direction, with their left sides.
@@ -187,7 +187,7 @@ const INLINE: [&str; 21] = [
 
 /// A part of the document's text that goes in one direction.
 pub fn run(doc: &Document, node: NodeId, span: Span, face: Face, size: f32, rtl: bool) -> Run<'_> {
-    Run { text: doc.str(span), face, size, rtl, context: context(doc, node, span.start..span.end) }
+    Run { text: doc.str(span), face, size, rtl, context: context(doc, node, span.start..span.end), spacing: 0.0 }
 }
 
 /// The letters around a part of a text node, which can be in other nodes.
