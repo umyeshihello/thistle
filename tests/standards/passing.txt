@@ -4457,7 +4457,6 @@
 /css/css-text/line-break/line-break-loose-017a.xht
 /css/css-text/line-break/line-break-loose-017b.xht
 /css/css-text/line-break/line-break-loose-018.xht
-/css/css-text/line-break/line-break-loose-hyphens-001.html
 /css/css-text/line-break/line-break-loose-hyphens-002.html
 /css/css-text/line-break/line-break-normal-011.xht
 /css/css-text/line-break/line-break-normal-012.xht
@@ -4469,9 +4468,6 @@
 /css/css-text/line-breaking/line-breaking-010.html
 /css/css-text/line-breaking/line-breaking-atomic-008.html
 /css/css-text/line-breaking/line-breaking-atomic-009.html
-/css/css-text/line-breaking/line-breaking-ic-001.html
-/css/css-text/line-breaking/line-breaking-ic-002.html
-/css/css-text/line-breaking/line-breaking-ic-003.html
 /css/css-text/line-breaking/line-breaking-replaced-001.html
 /css/css-text/line-breaking/line-breaking-replaced-004.html
 /css/css-text/line-breaking/line-breaking-replaced-005.html
@@ -4652,10 +4648,6 @@
 /css/css-text/white-space/trailing-ideographic-space-009.html
 /css/css-text/white-space/trailing-ideographic-space-026.html
 /css/css-text/white-space/trailing-ideographic-space-027.html
-/css/css-text/white-space/trailing-ideographic-space-break-spaces-001.html
-/css/css-text/white-space/trailing-ideographic-space-break-spaces-003.html
-/css/css-text/white-space/trailing-ideographic-space-break-spaces-005.html
-/css/css-text/white-space/trailing-ideographic-space-break-spaces-006.html
 /css/css-text/white-space/trailing-space-rtl-001.html
 /css/css-text/white-space/white-space-applies-to-text-001.html
 /css/css-text/white-space/white-space-intrinsic-size-025.html
@@ -4717,7 +4709,6 @@
 /css/css-text/wrap-inside/wrap-inside-avoid-overflow-wrap.html
 /css/css-text/wrap-inside/wrap-inside-avoid-single-word.html
 /css/css-text/writing-system/writing-system-font-001.html
-/css/css-text/writing-system/writing-system-line-break-002.html
 /css/css-ui/accent-color-parent-currentcolor.html
 /css/css-ui/accent-color-visited.html
 /css/css-ui/appearance-auto-001.html

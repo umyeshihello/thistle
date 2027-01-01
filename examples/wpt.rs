@@ -31,6 +31,8 @@ const WIDTH: usize = 812;
 const TOOLBAR: usize = 40;
 const HEIGHT: usize = 600 + TOOLBAR;
 const PASSING: &str = "tests/standards/passing.txt";
+/// Tests whose result depends on which fonts are installed.
+const NEEDS_FONTS: &str = "tests/standards/needs-fonts.txt";
 
 struct Test {
     path: String,
@@ -64,9 +66,12 @@ fn main() {
     }
     let passing = std::fs::read_to_string(PASSING).unwrap_or_default();
     let passing: BTreeSet<&str> = passing.lines().collect();
+    let ignored = std::fs::read_to_string(NEEDS_FONTS).unwrap_or_default();
+    let ignored: BTreeSet<&str> = ignored.lines().collect();
     let mut tests = Vec::new();
     find(&root, &root.join("css"), &mut tests);
     tests.retain(|t| t.path.contains(&filter) && (all || update || passing.contains(t.path.as_str())));
+    tests.retain(|t| !ignored.contains(t.path.as_str()));
     tests.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(save) = &save {
         std::fs::create_dir_all(save).expect("can be created");

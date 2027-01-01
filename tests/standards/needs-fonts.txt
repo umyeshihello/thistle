@@ -1,0 +1,9 @@
+/css/css-text/line-break/line-break-loose-hyphens-001.html
+/css/css-text/line-breaking/line-breaking-ic-001.html
+/css/css-text/line-breaking/line-breaking-ic-002.html
+/css/css-text/line-breaking/line-breaking-ic-003.html
+/css/css-text/white-space/trailing-ideographic-space-break-spaces-001.html
+/css/css-text/white-space/trailing-ideographic-space-break-spaces-003.html
+/css/css-text/white-space/trailing-ideographic-space-break-spaces-005.html
+/css/css-text/white-space/trailing-ideographic-space-break-spaces-006.html
+/css/css-text/writing-system/writing-system-line-break-002.html
