@@ -86,10 +86,6 @@ impl Selection {
         Some(Selection { anchor: find(self.anchor)?, focus: find(self.focus)? })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.anchor == self.focus
-    }
-
     /// The selected part of an item, relative to the start of its text.
     pub fn range_in(&self, index: usize, item: &Item) -> Option<Range<usize>> {
         let (start, end) = (self.anchor.min(self.focus), self.anchor.max(self.focus));

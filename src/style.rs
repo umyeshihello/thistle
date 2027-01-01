@@ -190,14 +190,20 @@ impl<'a> Cascade<'a> {
         let hints = hints::declarations(self.doc, id);
         let inline = self.doc.attr(id, "style").map(parse_declarations).unwrap_or_default();
         if hints.is_empty() && inline.is_empty() {
-            if let Some(&index) = self.known.get(&(parent, rules.clone())) {
-                return index;
-            }
-            let index = self.compute(parent, &rules, &[], &[]);
-            self.known.insert((parent, rules), index);
-            return index;
+            return self.known_or_new(parent, rules);
         }
         self.compute(parent, &rules, &hints, &inline)
+    }
+
+    /// The style that follows from nothing but rules.
+    fn known_or_new(&mut self, parent: u32, rules: Box<[u32]>) -> u32 {
+        let key = (parent, rules);
+        if let Some(&index) = self.known.get(&key) {
+            return index;
+        }
+        let index = self.compute(parent, &key.1, &[], &[]);
+        self.known.insert(key, index);
+        index
     }
 
     /// The style of a box that style sheets add to the element that was just
@@ -216,14 +222,7 @@ impl<'a> Cascade<'a> {
         matched.sort_unstable();
         matched.dedup();
         let rules: Box<[u32]> = matched.iter().map(|m| m.2).collect();
-        let index = match self.known.get(&(parent, rules.clone())) {
-            Some(index) => *index,
-            None => {
-                let index = self.compute(parent, &rules, &[], &[]);
-                self.known.insert((parent, rules), index);
-                index
-            }
-        };
+        let index = self.known_or_new(parent, rules);
         let style = &self.unique[index as usize];
         (style.content.is_some() && style.display != Display::None).then_some(index)
     }
