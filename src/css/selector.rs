@@ -14,7 +14,9 @@ pub enum Part {
     Class(Box<str>),
     Attr {
         name: Box<str>,
-        test: AttrTest,
+        /// The character in front of "=", or "=" alone. `None` if the attribute
+        /// only has to exist.
+        test: Option<(char, Box<str>)>,
         ignore_case: bool,
     },
     /// `:is()` and `:where()`.
@@ -52,18 +54,6 @@ impl Part {
     pub fn is_combinator(&self) -> bool {
         matches!(self, Part::Descendant | Part::Child | Part::NextSibling | Part::LaterSibling)
     }
-}
-
-#[derive(Debug, PartialEq)]
-pub enum AttrTest {
-    Exists,
-    Equals(Box<str>),
-    HasWord(Box<str>),
-    /// Equal, or starting with the value and "-".
-    Lang(Box<str>),
-    StartsWith(Box<str>),
-    EndsWith(Box<str>),
-    Contains(Box<str>),
 }
 
 /// A box that style sheets add inside of an element.
@@ -199,29 +189,20 @@ fn parse_attr(css: &str) -> Option<Part> {
     let Some(Token::Ident(name)) = tokens.next_solid() else { return None };
     let name = name.to_ascii_lowercase().into();
     let operator = match tokens.next_solid() {
-        None => return Some(Part::Attr { name, test: AttrTest::Exists, ignore_case: false }),
+        None => return Some(Part::Attr { name, test: None, ignore_case: false }),
         Some(Token::Delim('=')) => '=',
-        Some(Token::Delim(c)) if tokens.next() == Some(Token::Delim('=')) => c,
+        Some(Token::Delim(c @ ('~' | '|' | '^' | '$' | '*'))) if tokens.next() == Some(Token::Delim('=')) => c,
         _ => return None,
     };
     let Some(Token::Ident(value) | Token::String(value)) = tokens.next_solid() else { return None };
-    let value: Box<str> = value.into();
-    let test = match operator {
-        '=' => AttrTest::Equals(value),
-        '~' => AttrTest::HasWord(value),
-        '|' => AttrTest::Lang(value),
-        '^' => AttrTest::StartsWith(value),
-        '$' => AttrTest::EndsWith(value),
-        '*' => AttrTest::Contains(value),
-        _ => return None,
-    };
     let ignore_case = match tokens.next_solid() {
         None => false,
         Some(Token::Ident(flag)) if flag.eq_ignore_ascii_case("i") => true,
         Some(Token::Ident(flag)) if flag.eq_ignore_ascii_case("s") => false,
         _ => return None,
     };
-    Some(Part::Attr { name, test, ignore_case })
+    let value = if ignore_case { value.to_ascii_lowercase() } else { value.into() };
+    Some(Part::Attr { name, test: Some((operator, value.into())), ignore_case })
 }
 
 /// The first colon was just consumed.
@@ -424,7 +405,11 @@ impl<'a> Matcher<'a> {
                 doc.attr(node, "class").is_some_and(|c| c.split_ascii_whitespace().any(|c| c == &**class))
             }
             Part::Attr { name, test, ignore_case } => {
-                doc.attr(node, name).is_some_and(|value| test.matches(value, *ignore_case))
+                let Some(value) = doc.attr(node, name) else { return false };
+                test.as_ref().is_none_or(|(operator, wanted)| match ignore_case {
+                    true => attr_matches(*operator, wanted, &value.to_ascii_lowercase()),
+                    false => attr_matches(*operator, wanted, value),
+                })
             }
             Part::Is(list) => list.iter().any(|s| self.matches(s, node)),
             Part::Not(list) => !list.iter().any(|s| self.matches(s, node)),
@@ -470,31 +455,17 @@ impl<'a> Matcher<'a> {
     }
 }
 
-impl AttrTest {
-    fn matches(&self, value: &str, ignore_case: bool) -> bool {
-        if ignore_case {
-            let lower = |s: &str| s.to_ascii_lowercase().into_boxed_str();
-            let test = match self {
-                AttrTest::Exists => return true,
-                AttrTest::Equals(v) => AttrTest::Equals(lower(v)),
-                AttrTest::HasWord(v) => AttrTest::HasWord(lower(v)),
-                AttrTest::Lang(v) => AttrTest::Lang(lower(v)),
-                AttrTest::StartsWith(v) => AttrTest::StartsWith(lower(v)),
-                AttrTest::EndsWith(v) => AttrTest::EndsWith(lower(v)),
-                AttrTest::Contains(v) => AttrTest::Contains(lower(v)),
-            };
-            return test.matches(&lower(value), false);
-        }
-        match self {
-            AttrTest::Exists => true,
-            AttrTest::Equals(v) => value == &**v,
-            AttrTest::HasWord(v) => value.split_ascii_whitespace().any(|w| w == &**v),
-            AttrTest::Lang(v) => value.strip_prefix(&**v).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
-            // An empty value matches nothing.
-            AttrTest::StartsWith(v) => !v.is_empty() && value.starts_with(&**v),
-            AttrTest::EndsWith(v) => !v.is_empty() && value.ends_with(&**v),
-            AttrTest::Contains(v) => !v.is_empty() && value.contains(&**v),
-        }
+fn attr_matches(operator: char, wanted: &str, value: &str) -> bool {
+    match operator {
+        '=' => value == wanted,
+        '~' => value.split_ascii_whitespace().any(|word| word == wanted),
+        // Equal, or starting with the value and "-".
+        '|' => value.strip_prefix(wanted).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+        // An empty value matches nothing.
+        _ if wanted.is_empty() => false,
+        '^' => value.starts_with(wanted),
+        '$' => value.ends_with(wanted),
+        _ => value.contains(wanted),
     }
 }
 
