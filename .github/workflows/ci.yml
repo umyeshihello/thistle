@@ -1,5 +1,29 @@
+# Tests and builds everything. For tags like "v0.1.0", it also publishes a
+# release if all of that has worked, so a tag can be pushed together with its
+# commit.
+#
+# Dependencies are only built when they change. Tags can use the caches of the
+# main branch but not those of each other, so only the main branch saves them.
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# A new commit makes the runs for older ones pointless.
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+env:
+  # Panics still say where they happened.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
 
 jobs:
   test:
@@ -10,13 +34,131 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # The assembler for the AVIF decoder.
-      - uses: ilammy/setup-nasm@v1
+      # The assembler for the AVIF decoder. The action builds it from source on
+      # Linux, which takes longer than installing it.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends nasm
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked
-      - run: cargo build --release --locked
+
+  linux:
+    # An old version, so that the program also runs on older systems.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y --no-install-recommends nasm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --bin thistle
+      - run: tar -czf thistle-linux-x86_64.tar.gz README.md LICENSE -C target/release thistle
       - uses: actions/upload-artifact@v4
         with:
-          name: thistle-${{ matrix.os }}
-          path: |
-            target/release/thistle
-            target/release/thistle.exe
+          name: linux
+          path: thistle-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # Not just "UPX", which UPX itself reads options from.
+      UPX_NAME: upx-5.3.1-win64
+      UPX_SHA256: 9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --bin thistle --example images
+      - name: Compress
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe -sSfLO "https://github.com/upx/upx/releases/download/v5.3.1/$env:UPX_NAME.zip"
+          if ((Get-FileHash "$env:UPX_NAME.zip").Hash -ne $env:UPX_SHA256) { throw "UPX has the wrong hash" }
+          Expand-Archive "$env:UPX_NAME.zip" .
+          Copy-Item target/release/thistle.exe thistle.exe
+          Copy-Item target/release/examples/images.exe images.exe
+          & "$env:UPX_NAME/upx.exe" -9 thistle.exe images.exe
+          if ($LASTEXITCODE -ne 0) { throw "UPX failed" }
+          & "$env:UPX_NAME/upx.exe" -t thistle.exe
+          if ($LASTEXITCODE -ne 0) { throw "the compressed program is damaged" }
+      - name: Check that recovering from panics still works
+        run: |
+          $output = & ./images.exe tests/damaged/panics.avif tests/images/420.avif 2>&1 | Out-String
+          $output
+          if ($LASTEXITCODE -ne 0) { throw "it crashed" }
+          if ($output -notmatch "\(failed\)") { throw "the damaged image did not fail" }
+      - name: Check the icon and that it runs
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/thistle.exe").ToBitmap()
+          $icon.Save("$PWD/icon.png")
+          # The border of the logo is almost black.
+          $pixel = $icon.GetPixel(16, 0)
+          "Icon: $($icon.Width) * $($icon.Height), border $pixel"
+          if ($pixel.A -ne 255 -or $pixel.R -gt 60) { throw "this is not the icon" }
+          foreach ($program in "target/release/thistle.exe", "thistle.exe") {
+            $process = Start-Process $program "https://example.com" -PassThru
+            Start-Sleep 10
+            $process.Refresh()
+            if ($process.HasExited) { throw "$program ended with $($process.ExitCode)" }
+            $size = (Get-Item $program).Length
+            "{0}: {1:N1} MB file, {2:N1} MB working set, {3:N1} MB private, window '{4}'" -f $program,
+              ($size / 1MB), ($process.WorkingSet64 / 1MB), ($process.PrivateMemorySize64 / 1MB), $process.MainWindowTitle
+            if ($process.MainWindowTitle -notmatch "Thistle") { throw "no window" }
+            $process.Kill()
+          }
+      - name: Package
+        run: |
+          $ErrorActionPreference = "Stop"
+          Rename-Item thistle.exe thistle-windows-x86_64-upx.exe
+          # Not compressed by UPX, so that Windows only loads the parts in use.
+          Compress-Archive target/release/thistle.exe, README.md, LICENSE thistle-windows-x86_64.zip -CompressionLevel Optimal
+          Expand-Archive thistle-windows-x86_64.zip check
+          $hashes = "target/release/thistle.exe", "check/thistle.exe" | ForEach-Object { (Get-FileHash $_).Hash }
+          if ($hashes[0] -ne $hashes[1]) { throw "the zip file is damaged" }
+          Get-ChildItem check, thistle-windows-* | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: thistle-windows-x86_64*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-icon
+          path: icon.png
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [test, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml says $version"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{linux,windows}"
+          merge-multiple: true
+          path: files
+      - run: |
+          (cd files && sha256sum thistle-* > SHA256SUMS && cat SHA256SUMS)
+          cat > notes.md <<'END'
+          - **Windows**: `thistle-windows-x86_64.zip` has the normal program and is the better choice, as it uses less memory. `thistle-windows-x86_64-upx.exe` is a single, smaller file, but has to unpack itself into memory.
+          - **Linux**: `thistle-linux-x86_64.tar.gz`
+          END
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Thistle $GITHUB_REF_NAME" --generate-notes --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

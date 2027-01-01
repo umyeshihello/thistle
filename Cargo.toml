@@ -44,7 +44,8 @@ asm = ["re_rav1d/asm"]
 opt-level = 1
 
 [profile.release]
-lto = true
+# As fast as full LTO when measured, and builds in half the time.
+lto = "thin"
 codegen-units = 1
 # Not "abort", because damaged images can make decoders panic.
 panic = "unwind"
