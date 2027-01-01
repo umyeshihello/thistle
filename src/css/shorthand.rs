@@ -193,13 +193,13 @@ fn each_once(css: &str, properties: &[Property]) -> Option<Longhands> {
     let mut tokens = Tokenizer::new(css);
     let mut found: Vec<Option<Value>> = vec![None; properties.len()];
     while tokens.clone().next_solid().is_some() {
-        let matched = properties.iter().enumerate().filter(|(i, _)| found[*i].is_none()).find_map(|(i, p)| {
-            let mut attempt = tokens.clone();
-            p.parse(&mut attempt).map(|value| (i, value, attempt))
-        });
-        let (i, value, rest) = matched?;
+        let matched = properties
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| found[*i].is_none())
+            .find_map(|(i, p)| Some((i, p.parse(&mut tokens)?)));
+        let (i, value) = matched?;
         found[i] = Some(value);
-        tokens = rest;
     }
     if found.iter().all(Option::is_none) {
         return None;
@@ -263,26 +263,18 @@ fn font(css: &str) -> Option<Longhands> {
     let mut style = Value::Keyword(Keyword::Normal);
     let mut weight = Value::Keyword(Keyword::Normal);
     let size = loop {
-        let mut attempt = tokens.clone();
-        if let Some(size) = FontSize.parse(&mut attempt) {
-            tokens = attempt;
+        if let Some(size) = FontSize.parse(&mut tokens) {
             break size;
-        }
-        let mut attempt = tokens.clone();
-        if let Some(value) = FontWeight.parse(&mut attempt) {
-            tokens = attempt;
+        } else if let Some(value) = FontWeight.parse(&mut tokens) {
             if value != Value::Keyword(Keyword::Normal) {
                 weight = value;
             }
-            continue;
+        } else if let Some(value) = FontStyle.parse(&mut tokens) {
+            style = value;
+        } else {
+            // Variants and widths are skipped.
+            let Some(Token::Ident(_)) = tokens.next_solid() else { return None };
         }
-        let mut attempt = tokens.clone();
-        if let Some(value) = FontStyle.parse(&mut attempt) {
-            (style, tokens) = (value, attempt);
-            continue;
-        }
-        // Variants and widths are skipped.
-        let Some(Token::Ident(_)) = tokens.next_solid() else { return None };
     };
     let mut attempt = tokens.clone();
     let mut line_height = Value::Keyword(Keyword::Normal);

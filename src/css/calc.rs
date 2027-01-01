@@ -62,11 +62,8 @@ pub fn calc(css: &str, depth: usize) -> Option<Calc> {
                 continue;
             }
             Token::Number(n) => Calc::Number(n),
-            Token::Percentage(n) => single(n, Unit::Percent),
-            Token::Dimension(n, unit) => match length(n, &unit)? {
-                Value::Length(n, unit) => single(n, unit),
-                _ => return None,
-            },
+            Token::Percentage(n) => Calc::Length(Value::Length(n, Unit::Percent).sum()?),
+            Token::Dimension(n, unit) => Calc::Length(length(n, &unit)?.sum()?),
             Token::Open('(') if depth < 16 => calc(tokens.take_block(')'), depth + 1)?,
             Token::Function(name) if is_calc(&name) && depth < 16 => calc(tokens.take_block(')'), depth + 1)?,
             _ => return None,
@@ -83,10 +80,4 @@ pub fn calc(css: &str, depth: usize) -> Option<Calc> {
         return None;
     }
     add(total, scale(product?, if subtract { -1.0 } else { 1.0 }))
-}
-
-fn single(n: f32, unit: Unit) -> Calc {
-    let mut sum = [0.0; 6];
-    sum[unit as usize] = n;
-    Calc::Length(sum)
 }

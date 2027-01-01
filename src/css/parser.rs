@@ -198,14 +198,8 @@ impl Stylesheet {
 fn parse_import(css: &str) -> Option<Import> {
     let mut tokens = Tokenizer::new(css);
     let url = match tokens.next_solid()? {
-        Token::String(url) | Token::Url(url) => url,
-        Token::Function(name) if name.eq_ignore_ascii_case("url") => {
-            match Tokenizer::new(tokens.take_block(')')).next_solid()? {
-                Token::String(url) => url,
-                _ => return None,
-            }
-        }
-        _ => return None,
+        Token::String(url) => url,
+        token => tokens.url_in(&token)?,
     };
     tokens.skip_whitespace();
     let mut after = tokens.clone();

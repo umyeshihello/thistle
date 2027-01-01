@@ -121,6 +121,21 @@ impl<'a> Tokenizer<'a> {
         self.take_until(|t| *t == Token::Close(close)).0
     }
 
+    /// The address in a token that was just consumed, which is followed by it
+    /// if there are quotes.
+    pub fn url_in(&mut self, token: &Token<'a>) -> Option<Cow<'a, str>> {
+        match token {
+            Token::Url(url) => Some(url.clone()),
+            Token::Function(name) if name.eq_ignore_ascii_case("url") => {
+                match Tokenizer::new(self.take_block(')')).next_solid()? {
+                    Token::String(url) => Some(url),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Section 4.3.7. The backslash is next.
     fn escape(&mut self) -> char {
         self.take(1);

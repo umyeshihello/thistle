@@ -2,7 +2,7 @@
 //! resolved to device pixels and keywords turned into types.
 
 use crate::canvas::{Color, TRANSPARENT};
-use crate::css::{Content, Counts, Families, Keyword, Property, Sum, Unit, Value};
+use crate::css::{Content, Counts, Families, Keyword, Property, Unit, Value};
 use crate::font::{Base, Face, Metrics};
 use std::sync::Arc;
 
@@ -864,15 +864,7 @@ fn counts(value: &Value) -> Option<Arc<Counts>> {
 }
 
 pub fn resolve(value: &Value, em: f32, units: &Units) -> Option<Length> {
-    let sum: Sum = match value {
-        Value::Length(n, unit) => {
-            let mut sum = [0.0; 6];
-            sum[*unit as usize] = *n;
-            sum
-        }
-        Value::Calc(sum) => **sum,
-        _ => return None,
-    };
+    let sum = value.sum()?;
     let of = |unit: Unit| sum[unit as usize];
     let viewport = of(Unit::Vw) * units.viewport_width + of(Unit::Vh) * units.viewport_height;
     let pixels = of(Unit::Px) * units.scale + of(Unit::Em) * em + of(Unit::Rem) * units.rem + viewport / 100.0;

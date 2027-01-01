@@ -2,7 +2,7 @@
 //! by the same properties, as hardly any element has both. Of several images,
 //! only the first is used, and gradients are skipped.
 
-use super::property::{Keyword, Property, Sum, Unit, Value};
+use super::property::{Keyword, Property, Unit, Value};
 use super::shorthand::Longhands;
 use super::tokenizer::{Token, Tokenizer};
 use std::sync::Arc;
@@ -54,9 +54,8 @@ fn layer(css: &str) -> Option<Layer> {
     let mut any = false;
     while let Some(token) = tokens.clone().next_solid() {
         any = true;
-        let mut attempt = tokens.clone();
-        if let Some(color) = Property::BackgroundColor.parse(&mut attempt) {
-            (layer.color, tokens) = (Some(color), attempt);
+        if let Some(color) = Property::BackgroundColor.parse(&mut tokens) {
+            layer.color = Some(color);
         } else if let Some(position) = position(&mut tokens) {
             layer.placement.extend(position);
         } else if let Some(repeat) = repeat(&mut tokens) {
@@ -78,18 +77,8 @@ fn layer(css: &str) -> Option<Layer> {
     any.then_some(layer)
 }
 
-/// The address in a token, which is followed by it if there are quotes.
-fn url(token: &Token, tokens: &mut Tokenizer) -> Option<Value> {
-    let url = match token {
-        Token::Url(url) => url.to_string(),
-        Token::Function(name) if name.eq_ignore_ascii_case("url") => {
-            let mut inside = Tokenizer::new(tokens.take_block(')'));
-            let Some(Token::String(url)) = inside.next_solid() else { return None };
-            url.into_owned()
-        }
-        _ => return None,
-    };
-    Some(Value::Url(Arc::new(url)))
+fn url<'a>(token: &Token<'a>, tokens: &mut Tokenizer<'a>) -> Option<Value> {
+    Some(Value::Url(Arc::new(tokens.url_in(token)?.into_owned())))
 }
 
 /// `background-image` or `mask-image`.
@@ -125,23 +114,21 @@ pub fn position(tokens: &mut Tokenizer) -> Option<Longhands> {
     let mut parts: Vec<(Option<K>, Option<Value>)> = Vec::new();
     for _ in 0..4 {
         let mut attempt = tokens.clone();
-        if let Some(value) = Property::BackgroundX.parse(&mut attempt) {
+        if let Some(value) = Property::BackgroundX.parse(tokens) {
             match parts.last_mut() {
                 // "right 10px", but in "right 10px" alone it is the height.
                 Some((Some(_), offset @ None)) => *offset = Some(value),
                 _ => parts.push((None, Some(value))),
             }
-        } else if let Some(Token::Ident(word)) = {
-            attempt = tokens.clone();
-            attempt.next_solid()
-        } && let Some(keyword @ (K::Left | K::Right | K::Top | K::Bottom | K::Center)) =
-            Keyword::from_css(&word.to_ascii_lowercase())
+        } else if let Some(Token::Ident(word)) = attempt.next_solid()
+            && let Some(keyword @ (K::Left | K::Right | K::Top | K::Bottom | K::Center)) =
+                Keyword::from_css(&word.to_ascii_lowercase())
         {
             parts.push((Some(keyword), None));
+            *tokens = attempt;
         } else {
             break;
         }
-        *tokens = attempt;
     }
     let is_vertical = |side: Option<K>| matches!(side, Some(K::Top | K::Bottom));
     let center = || (Some(K::Center), None);
@@ -167,15 +154,7 @@ pub fn position(tokens: &mut Tokenizer) -> Option<Longhands> {
 
 /// 100% minus a length.
 fn from_end(offset: Value) -> Value {
-    let mut sum: Sum = match offset {
-        Value::Calc(sum) => *sum,
-        Value::Length(n, unit) => {
-            let mut sum = Sum::default();
-            sum[unit as usize] = n;
-            sum
-        }
-        _ => Sum::default(),
-    };
+    let mut sum = offset.sum().unwrap_or_default();
     sum.iter_mut().for_each(|n| *n = -*n);
     sum[Unit::Percent as usize] += 100.0;
     Value::Calc(Box::new(sum))
@@ -183,11 +162,7 @@ fn from_end(offset: Value) -> Value {
 
 pub fn size(tokens: &mut Tokenizer) -> Option<Longhands> {
     let width = Property::BackgroundWidth.parse(tokens)?;
-    let mut attempt = tokens.clone();
-    let mut height = Value::Keyword(Keyword::Auto);
-    if let Some(value) = Property::BackgroundHeight.parse(&mut attempt) {
-        (height, *tokens) = (value, attempt);
-    }
+    let height = Property::BackgroundHeight.parse(tokens).unwrap_or(Value::Keyword(Keyword::Auto));
     Some(vec![(Property::BackgroundWidth, width), (Property::BackgroundHeight, height)])
 }
 

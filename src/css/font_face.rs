@@ -114,16 +114,8 @@ fn sources(css: &str) -> Vec<Arc<str>> {
 /// Parses `url(x) [format(y)]`. Fonts on the system are not looked for.
 fn source_url(css: &str) -> Option<Arc<str>> {
     let mut tokens = Tokenizer::new(css);
-    let url: Arc<str> = match tokens.next_solid()? {
-        Token::Url(url) => (*url).into(),
-        Token::Function(name) if name.eq_ignore_ascii_case("url") => {
-            match Tokenizer::new(tokens.take_block(')')).next_solid()? {
-                Token::String(url) => (*url).into(),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
+    let token = tokens.next_solid()?;
+    let url: Arc<str> = tokens.url_in(&token)?.into();
     while let Some(token) = tokens.next_solid() {
         let Token::Function(name) = token else { continue };
         let argument = tokens.take_block(')');

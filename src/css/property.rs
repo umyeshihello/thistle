@@ -147,6 +147,21 @@ pub enum Value {
     Counts(Arc<Counts>),
 }
 
+impl Value {
+    /// A length or the result of a calculation with one.
+    pub fn sum(&self) -> Option<Sum> {
+        match self {
+            Value::Length(n, unit) => {
+                let mut sum = Sum::default();
+                sum[*unit as usize] = *n;
+                Some(sum)
+            }
+            Value::Calc(sum) => Some(**sum),
+            _ => None,
+        }
+    }
+}
+
 // What a property accepts besides its keywords.
 const LENGTH: u8 = 1;
 const PERCENT: u8 = 2;
@@ -331,8 +346,15 @@ impl Property {
         }
     }
 
-    /// Reads one value of this property.
+    /// Reads one value of this property. Without one, nothing is consumed.
     pub fn parse(self, tokens: &mut Tokenizer) -> Option<Value> {
+        let mut attempt = tokens.clone();
+        let value = self.parse_next(&mut attempt)?;
+        *tokens = attempt;
+        Some(value)
+    }
+
+    fn parse_next(self, tokens: &mut Tokenizer) -> Option<Value> {
         let (keywords, accepts) = self.accepts();
         let has = |flag| accepts & flag != 0;
         let in_range = |n: f32| n >= 0.0 || has(NEGATIVE);
