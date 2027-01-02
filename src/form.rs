@@ -26,6 +26,10 @@ impl Control {
 }
 
 pub fn control(doc: &Document, id: NodeId) -> Option<Control> {
+    // Most elements are none, and this is asked a lot.
+    if !matches!(doc.tag(id), "input" | "button" | "select" | "textarea") {
+        return None;
+    }
     let kind = doc.attr(id, "type").unwrap_or_default().to_ascii_lowercase();
     Some(match (doc.tag(id), kind.as_str()) {
         ("textarea", _) => Control::TextArea,
