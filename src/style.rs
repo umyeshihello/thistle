@@ -167,9 +167,10 @@ struct Cascade<'a> {
     fonts: FontSet,
     /// The custom properties that go with each unique style.
     scopes: Vec<Option<Rc<Scope>>>,
-    /// Unique styles by parent style and matching rules. Elements that agree in
-    /// these look the same, which spares computing and storing most styles.
-    known: HashMap<(u32, Box<[u32]>), u32>,
+    /// Unique styles by parent style, matching rules and `style` attribute.
+    /// Elements that agree in these look the same, which spares computing and
+    /// storing most styles.
+    known: HashMap<(u32, Box<[u32]>, &'a str), u32>,
     /// The element being styled and its ancestors, each with a filter of what
     /// there is from it upwards.
     ancestors: Vec<(NodeId, Filter)>,
@@ -188,20 +189,20 @@ impl<'a> Cascade<'a> {
         self.match_rules(id);
         let rules: Box<[u32]> = self.matched.iter().map(|(_, _, rule)| *rule).collect();
         let hints = hints::declarations(self.doc, id);
-        let inline = self.doc.attr(id, "style").map(parse_declarations).unwrap_or_default();
-        if hints.is_empty() && inline.is_empty() {
-            return self.known_or_new(parent, rules);
+        let inline = self.doc.attr(id, "style").unwrap_or_default();
+        if hints.is_empty() {
+            return self.known_or_new(parent, rules, inline);
         }
-        self.compute(parent, &rules, &hints, &inline)
+        self.compute(parent, &rules, &hints, &parse_declarations(inline))
     }
 
     /// The style that follows from nothing but rules.
-    fn known_or_new(&mut self, parent: u32, rules: Box<[u32]>) -> u32 {
-        let key = (parent, rules);
+    fn known_or_new(&mut self, parent: u32, rules: Box<[u32]>, inline: &'a str) -> u32 {
+        let key = (parent, rules, inline);
         if let Some(&index) = self.known.get(&key) {
             return index;
         }
-        let index = self.compute(parent, &key.1, &[], &[]);
+        let index = self.compute(parent, &key.1, &[], &parse_declarations(inline));
         self.known.insert(key, index);
         index
     }
@@ -222,7 +223,7 @@ impl<'a> Cascade<'a> {
         matched.sort_unstable();
         matched.dedup();
         let rules: Box<[u32]> = matched.iter().map(|m| m.2).collect();
-        let index = self.known_or_new(parent, rules);
+        let index = self.known_or_new(parent, rules, "");
         let style = &self.unique[index as usize];
         (style.content.is_some() && style.display != Display::None).then_some(index)
     }
@@ -380,6 +381,18 @@ mod tests {
         let styles = compute(&mut doc, &sheets, Window { width: 1600.0, height: 1200.0, scale: 2.0 });
         let id = doc.descendants(ROOT).find(|n| doc.attr(*n, "id") == Some("x")).unwrap();
         styles.get(id).clone()
+    }
+
+    #[test]
+    fn shares_equal_styles() {
+        let item = |style: &str| format!("<i style='{style}'>a</i>");
+        let mut doc = parse(&[item("color:red"), item("color:red"), item("color:blue"), item("")].concat());
+        let styles = compute(&mut doc, &[], Window { width: 800.0, height: 600.0, scale: 1.0 });
+        let items: Vec<u32> = doc.descendants(ROOT).filter(|n| doc.tag(*n) == "i").collect();
+        let indices: Vec<u32> = items.iter().map(|n| styles.by_node[*n as usize]).collect();
+        assert_eq!(indices[0], indices[1]);
+        assert!(indices[0] != indices[2] && indices[0] != indices[3] && indices[2] != indices[3]);
+        assert_eq!(items.iter().map(|n| styles.get(*n).color).collect::<Vec<_>>(), [0xff0000, 0xff0000, 0xff, 0]);
     }
 
     #[test]
