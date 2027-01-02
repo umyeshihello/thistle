@@ -14,6 +14,9 @@ pub struct Page {
     pub url: Url,
     pub title: String,
     pub doc: Document,
+    /// The `<base>` of the document. Links are resolved whenever the mouse
+    /// moves, which is too often to look for it each time.
+    base: Option<NodeId>,
     pub sheets: Vec<Sheet>,
     pub images: Images,
     /// These two are created on demand and dropped while the page is not shown.
@@ -31,8 +34,9 @@ impl Page {
     fn from_document(url: Url, mut doc: Document) -> Page {
         doc.target = target(&doc, &url);
         let title = doc.find("title").map(|t| doc.text_content(t)).unwrap_or_default();
-        let images = Images::new(base(&doc, &url));
-        Page { url, title, doc, sheets: Vec::new(), images, styles: None, layout: None, scroll: 0.0 }
+        let base = doc.descendants(ROOT).find(|n| doc.tag(*n) == "base" && doc.attr(*n, "href").is_some());
+        let images = Images::new(resolve_base(&doc, base, &url));
+        Page { url, title, doc, base, sheets: Vec::new(), images, styles: None, layout: None, scroll: 0.0 }
     }
 
     pub fn message(url: Url, heading: &str, detail: &str) -> Page {
@@ -118,7 +122,7 @@ impl Page {
     }
 
     pub fn base(&self) -> Url {
-        base(&self.doc, &self.url)
+        resolve_base(&self.doc, self.base, &self.url)
     }
 
     /// The link that a node is part of.
@@ -161,9 +165,8 @@ fn target(doc: &Document, url: &Url) -> Option<NodeId> {
 }
 
 /// What addresses in a document are relative to.
-fn base(doc: &Document, url: &Url) -> Url {
-    let bases = doc.descendants(ROOT).filter(|n| doc.tag(*n) == "base");
-    let href = bases.filter_map(|n| doc.attr(n, "href")).next();
+fn resolve_base(doc: &Document, base: Option<NodeId>, url: &Url) -> Url {
+    let href = base.and_then(|n| doc.attr(n, "href"));
     href.and_then(|href| url.join(href).ok()).unwrap_or_else(|| url.clone())
 }
 
