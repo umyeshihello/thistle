@@ -27,6 +27,8 @@ for the TLS and WebP libraries, and [NASM](https://nasm.us) for the AVIF decoder
 
 - **Ctrl+L**: address bar. Anything that isn't an address is searched on Wikipedia.
 - **Mouse**: drag to select text, double-click for a word, triple-click for a paragraph
+- **Middle mouse button** (Windows only): click and move the mouse to scroll, and
+  click again to stop, or hold the button while scrolling
 - **Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A**: copy, cut, paste, select all
 - **Alt+Left / Alt+Right**: back and forward
 - **F5** or **Ctrl+R**: reload

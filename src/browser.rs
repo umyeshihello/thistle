@@ -1,6 +1,7 @@
 //! The browser window's behaviour: navigation, history, input and drawing.
 //! It knows nothing about the windowing system, so tests can drive it.
 
+mod autoscroll;
 mod draw;
 mod images;
 
@@ -17,6 +18,7 @@ use crate::page::Page;
 use crate::selection::{Position, Selection};
 use crate::style::Window;
 use crate::url::Url;
+use autoscroll::Autoscroll;
 use std::time::{Duration, Instant};
 
 const START_PAGE: &str = "<title>New tab</title><h1>Thistle</h1>
@@ -68,6 +70,8 @@ pub enum Pointer {
     Default,
     Hand,
     Text,
+    /// While the middle button scrolls.
+    Scroll,
 }
 
 /// Where the keyboard input goes.
@@ -86,7 +90,7 @@ enum Entry {
     Position(Url, f32),
 }
 
-/// What moving the mouse does while its button is down.
+/// What moving the mouse does, mostly while its button is down.
 #[derive(Clone, Copy)]
 enum Drag {
     Nothing,
@@ -100,6 +104,7 @@ enum Drag {
     Field {
         select_all: bool,
     },
+    Autoscroll(Autoscroll),
 }
 
 /// The last time the mouse button was pressed.
@@ -212,6 +217,9 @@ impl Browser {
 
     pub fn pointer(&self) -> Pointer {
         let (x, y) = self.mouse;
+        if let Drag::Autoscroll(_) = self.drag {
+            return Pointer::Scroll;
+        }
         if self.hovered.is_some() {
             return Pointer::Hand;
         }
@@ -436,9 +444,12 @@ impl Browser {
         (content > view.h).then(|| Rect::new(view.w - width, y, width, height))
     }
 
+    fn max_scroll(&self) -> f32 {
+        (self.content_height() - self.view().h).max(0.0).round()
+    }
+
     pub fn scroll_by(&mut self, distance: f32) {
-        let max = (self.content_height() - self.view().h).max(0.0);
-        self.page.scroll = (self.page.scroll + distance).clamp(0.0, max).round();
+        self.page.scroll = (self.page.scroll + distance).round().clamp(0.0, self.max_scroll());
         self.update_hover();
         self.update_images();
         self.needs_redraw = true;
@@ -446,6 +457,7 @@ impl Browser {
 
     /// Scrolls by a number of mouse wheel notches or lines.
     pub fn wheel(&mut self, lines: f32) {
+        self.stop_autoscroll();
         self.scroll_by(lines * LINE_SCROLL * self.scale);
     }
 
@@ -467,6 +479,9 @@ impl Browser {
     // Input
 
     fn update_hover(&mut self) {
+        if let Drag::Autoscroll(_) = self.drag {
+            return; // Links that pass by are not pointed at.
+        }
         let link = self.hit(self.mouse.0, self.mouse.1).and_then(|n| self.page.link_at(n));
         let link = link.and_then(|href| self.page.resolve(href).ok()).map(|url| url.to_string());
         if link != self.hovered {
@@ -483,6 +498,7 @@ impl Browser {
         }
         match self.drag {
             Drag::Nothing => self.update_hover(),
+            Drag::Autoscroll(_) => self.aim_autoscroll(),
             Drag::ScrollBar(grip) => {
                 let Some(thumb) = self.thumb() else { return };
                 let view = self.view();
@@ -533,6 +549,9 @@ impl Browser {
     }
 
     pub fn mouse_pressed(&mut self) {
+        if self.stop_autoscroll() {
+            return;
+        }
         let (x, y) = self.mouse;
         let clicks = self.count_clicks();
         self.needs_redraw = true;
@@ -753,6 +772,9 @@ impl Browser {
 
     pub fn key(&mut self, key: Key) {
         self.needs_redraw = true;
+        if self.stop_autoscroll() && key == Key::Escape {
+            return;
+        }
         match key {
             Key::Back => return self.go(false),
             Key::Forward => return self.go(true),

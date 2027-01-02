@@ -1,6 +1,6 @@
 //! Drawing the page and the browser's own interface.
 
-use super::{BUTTON, Browser, Focus, TOOLBAR, control_field};
+use super::{BUTTON, Browser, Drag, Focus, TOOLBAR, control_field};
 use crate::bidi::Line;
 use crate::canvas::{Canvas, Color, Rect};
 use crate::field::Colors;
@@ -82,6 +82,15 @@ impl Browser {
         if let Some(thumb) = self.thumb() {
             canvas.fill(Rect { y: view.y, h: view.h, ..thumb }, CHROME);
             canvas.fill(thumb.inset(2.0 * self.scale), FAINT);
+        }
+        if let Drag::Autoscroll(scroll) = self.drag {
+            // Marks where the mouse has to be for the page to rest.
+            let (s, (x, y)) = (self.scale, scroll.origin);
+            let (rect, size) = (Rect::new(x - 12.0 * s, y - 12.0 * s, 24.0 * s, 24.0 * s), 18.0 * s);
+            canvas.fill(rect, WHITE);
+            canvas.border(rect, s, FAINT);
+            let left = x - self.fonts.width(Face::REGULAR, size, "↕") / 2.0;
+            canvas.text(&mut self.fonts, (left, baseline(rect, size)), Face::REGULAR, size, TEXT, "↕");
         }
         self.draw_status(&mut canvas);
         self.draw_toolbar(&mut canvas);

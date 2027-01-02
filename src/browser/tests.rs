@@ -504,3 +504,73 @@ fn target_styles_follow_the_fragment() {
     assert_eq!((look(&t), t.browser.page.scroll), ((false, true), 0.0));
     assert_eq!(t.requests.borrow().len(), 1);
 }
+
+#[test]
+fn middle_button_scrolls() {
+    let mut t = Test::new();
+    t.browser.open("http://a/");
+    t.respond(&"<p><a href=b>a long link to something</a>".repeat(200));
+    let later = |t: &mut Test, ms| {
+        let Drag::Autoscroll(_) = t.browser.drag else { return };
+        let due = t.browser.next_autoscroll_at().unwrap();
+        t.browser.autoscroll(due + Duration::from_millis(ms));
+    };
+    // A click, which does nothing until the mouse has moved.
+    t.browser.mouse_moved(20.0, 150.0);
+    t.browser.middle_pressed();
+    t.browser.middle_released();
+    t.browser.mouse_moved(20.0, 160.0);
+    assert!(t.browser.wake_at().is_none() && t.browser.pointer() == Pointer::Scroll);
+    t.browser.mouse_moved(20.0, 250.0);
+    assert!(t.browser.wake_at().is_some());
+    later(&mut t, 0);
+    let slow = t.browser.page.scroll;
+    assert!(slow > 0.0 && t.browser.hovered.is_none());
+    t.browser.mouse_moved(20.0, 290.0);
+    later(&mut t, 0);
+    assert!(t.browser.page.scroll > 2.0 * slow, "further away is faster");
+    // After a break, it goes on from where it was.
+    let before = t.browser.page.scroll;
+    later(&mut t, 60_000);
+    assert!(t.browser.page.scroll < before + 50.0);
+    t.browser.set_hidden(true);
+    assert!(t.browser.wake_at().is_none(), "nothing happens in hidden windows");
+    t.browser.set_hidden(false);
+    // Upwards, until the page ends.
+    t.browser.mouse_moved(20.0, 50.0);
+    for _ in 0..1000 {
+        if t.browser.wake_at().is_some() {
+            later(&mut t, 20);
+        }
+    }
+    assert_eq!(t.browser.page.scroll, 0.0);
+    assert!(t.browser.wake_at().is_none());
+    // The click that ends it does not follow the link below it.
+    t.browser.mouse_pressed();
+    t.browser.mouse_released();
+    assert!(t.browser.pointer() != Pointer::Scroll && t.requests.borrow().len() == 1);
+
+    // Holding the button.
+    t.browser.mouse_moved(20.0, 150.0);
+    t.browser.middle_pressed();
+    t.browser.mouse_moved(20.0, 200.0);
+    t.browser.middle_released();
+    assert!(matches!(t.browser.drag, Drag::Nothing));
+    // Other ways to end it.
+    let stops: [fn(&mut Browser); 3] = [|b| b.middle_pressed(), |b| b.key(Key::Escape), |b| b.wheel(1.0)];
+    for stop in stops {
+        t.browser.middle_pressed();
+        assert!(matches!(t.browser.drag, Drag::Autoscroll(_)));
+        stop(&mut t.browser);
+        assert!(matches!(t.browser.drag, Drag::Nothing));
+    }
+    // Neither the toolbar nor short pages can be scrolled.
+    t.browser.mouse_moved(20.0, 10.0);
+    t.browser.middle_pressed();
+    assert!(matches!(t.browser.drag, Drag::Nothing));
+    t.browser.open("http://b/");
+    t.respond("short");
+    t.browser.mouse_moved(20.0, 150.0);
+    t.browser.middle_pressed();
+    assert!(matches!(t.browser.drag, Drag::Nothing));
+}

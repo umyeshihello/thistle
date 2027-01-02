@@ -94,7 +94,7 @@ impl Browser {
     /// When `tick` has to be called, if at all.
     pub fn wake_at(&self) -> Option<Instant> {
         let frame = self.page.images.next_frame_at().filter(|_| !self.is_hidden);
-        self.relayout_due.into_iter().chain(frame).min()
+        self.relayout_due.into_iter().chain(frame).chain(self.next_autoscroll_at()).min()
     }
 
     /// Whether the window is minimised or covered.
@@ -137,7 +137,9 @@ impl Browser {
         if self.relayout_due.is_some_and(|due| due <= Instant::now()) {
             self.relayout_in_place();
         }
-        self.animate(Instant::now());
+        let now = Instant::now();
+        self.autoscroll(now);
+        self.animate(now);
     }
 
     /// Lays the page out again without moving what the user is looking at.

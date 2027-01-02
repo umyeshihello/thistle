@@ -72,6 +72,7 @@ impl App {
             Pointer::Default => CursorIcon::Default,
             Pointer::Hand => CursorIcon::Pointer,
             Pointer::Text => CursorIcon::Text,
+            Pointer::Scroll => CursorIcon::NsResize,
         });
         if self.browser.is_damaged() {
             self.has_requested = true;
@@ -228,6 +229,7 @@ impl ApplicationHandler<Done> for App {
                 self.browser.needs_redraw |= !is_hidden;
             }
             WindowEvent::ScaleFactorChanged { .. } => self.browser.needs_redraw = true,
+            WindowEvent::Focused(false) => _ = self.browser.stop_autoscroll(),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 self.browser.shift = self.modifiers.shift_key();
@@ -253,6 +255,9 @@ impl ApplicationHandler<Done> for App {
             WindowEvent::MouseInput { state, button, .. } => match (state, button) {
                 (ElementState::Pressed, MouseButton::Left) => self.browser.mouse_pressed(),
                 (ElementState::Released, MouseButton::Left) => self.browser.mouse_released(),
+                // Elsewhere, this button is for pasting.
+                (ElementState::Pressed, MouseButton::Middle) if cfg!(windows) => self.browser.middle_pressed(),
+                (ElementState::Released, MouseButton::Middle) => self.browser.middle_released(),
                 (ElementState::Pressed, MouseButton::Back) => self.browser.key(Key::Back),
                 (ElementState::Pressed, MouseButton::Forward) => self.browser.key(Key::Forward),
                 _ => {}
