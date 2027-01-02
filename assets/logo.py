@@ -1,157 +1,48 @@
+#!/usr/bin/env python3
+"""Draws the logo in the README. Needs Pillow.
 
-"""Draws the Thistle logo: a thistle in dithered dots. Needs numpy and Pillow.
-
-Usage: python3 logo.py logo.png icon.ico
+Usage: python3 logo.py logo.png
 """
-import math, sys
-import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
-
-N = 64          # dots per side
-S = 16          # supersampling of the greyscale drawing
-CELL = 12       # pixels per dot in the result
-BORDER = 6      # thickness of the border, in dots
-PALETTE = [(24, 19, 14), (139, 104, 66), (205, 175, 128), (244, 231, 203)]
-INK = PALETTE[0]
-
-def drawing():
-    """The picture in grey, 0 for black to 1 for cream."""
-    big = N * S
-    y, x = np.mgrid[0:big, 0:big] / S
-    cx = 32
-    # Light falls from the top left.
-    pixels = 1.0 - 0.36 * np.clip(np.hypot(x - 20, y - 14) / 58, 0, 1) ** 1.6
-
-    def shape(points):
-        mask = Image.new("L", (big, big), 0)
-        ImageDraw.Draw(mask).polygon([(a * S, b * S) for a, b in points], fill=255)
-        return mask
-
-    def paint(mask, shade, outline=1.0):
-        """Fills a shape and puts an ink line around it."""
-        nonlocal pixels
-        grown = mask.filter(ImageFilter.MaxFilter(int(outline * S) * 2 + 1))
-        pixels = np.where(np.asarray(grown) > 0, 0, pixels)
-        pixels = np.where(np.asarray(mask) > 0, shade, pixels)
-
-    paint(shape([(cx - 1, 46), (cx + 1, 46), (cx + 1, 66), (cx - 1, 66)]), .45)
-    for side, light in [(-1, .52), (1, .36)]:
-        m = lambda points: [(cx + side * a, b) for a, b in points]
-        paint(shape(m([(1.5, 61), (7, 60), (11, 61.5), (12.5, 56.5), (18, 57), (18, 51.5), (24, 50), (25, 39.5),
-                       (19.5, 43), (16.5, 40.5), (13.5, 46.5), (9, 46), (7, 52), (1.5, 56)])),
-              np.clip(light - (y - 48) * .014, .2, 1))
-        # The middle vein.
-        vein = Image.new("L", (big, big), 0)
-        ImageDraw.Draw(vein).line([(a * S, b * S) for a, b in m([(2, 58.5), (12, 51.5), (19.5, 46)])], fill=255, width=S)
-        pixels = np.where(np.asarray(vein) > 0, 0, pixels)
-
-    # The tuft: rows of spikes, from the back to the front.
-    for reach, count, spread, light in [(27, 9, 1.0, .34), (21, 8, .84, .52), (14.5, 7, .7, .74)]:
-        order = sorted(range(count), key=lambda i: -abs(i - (count - 1) / 2))
-        for i in order:
-            t = i / (count - 1) * 2 - 1
-            angle = t * spread
-            sx, sy = math.sin(angle), math.cos(angle)
-            foot = (cx + t * 6, 32)
-            tip = (cx + t * 3 + sx * reach, 32 - sy * reach)
-            w = 2.3
-            shade = np.clip(light - .12 * t + (32 - y) * .006, .12, 1)
-            paint(shape([(foot[0] - sy * w, foot[1] - sx * w), tip, (foot[0] + sy * w, foot[1] + sx * w)]), shade, .55)
-
-    # The bulb, shaded like a ball, with rows of scales.
-    bulb = Image.new("L", (big, big), 0)
-    ImageDraw.Draw(bulb).ellipse([(cx - 12) * S, 26 * S, (cx + 12) * S, 50 * S], fill=255)
-    bulb = Image.fromarray(np.where(y < 31, 0, np.asarray(bulb)).astype("uint8"))
-    shade = np.clip(1.0 - .72 * np.hypot(x - 26, y - 34) / 17, .1, 1)
-    paint(bulb, shade)
-
-    shrink = lambda image: np.asarray(image.resize((N, N), Image.BOX)) / 255.0
-    grey = shrink(Image.fromarray((np.clip(pixels, 0, 1) * 255).astype("uint8"))).copy()
-    # The scales go on the grid itself, so that dithering cannot break them up.
-    row, col = np.mgrid[0:N, 0:N]
-    lines = ((col + row - 63) % 6 == 0) | ((col - row) % 6 == 0)
-    grey[lines & (shrink(bulb) > .6)] = 0
-    return grey
-
-def bayer(n):
-    if n == 1:
-        return np.zeros((1, 1))
-    m = bayer(n // 2)
-    return np.block([[4 * m, 4 * m + 2], [4 * m + 3, 4 * m + 1]])
-
-# At 16 pixels, only something drawn for it is recognisable.
-TINY = """
-...b..bb..b...
-.b.bb.bb.bb.b.
-.bbbbbbbbbbbb.
-..bbbbbbbbbb..
-...bbbbbbbb...
-....bbbbbb....
-....######....
-...#t.tt.t#...
-...#.#tt#.#...
-...#t.tt.t#...
-bb..#.tt.#..bb
-bbb..####..bbb
-.bbb..##..bbb.
-..bbbb##bbbb..
-""".split()
-
-def icon(path):
-    """The Windows icon. Dots would only be noise at these sizes, so small ones
-    use the drawing without them, closer up and with a thinner border."""
-    grey = drawing()
-    ramp = [np.interp(grey, [0, .33, .66, 1], [c[i] for c in PALETTE]) for i in range(3)]
-    plain = Image.fromarray(np.stack(ramp, -1).astype("uint8"))
-    images = []
-    for size in [16, 20, 24, 32, 40, 48, 64, 128, 256]:
-        if size >= 128:
-            images.append(LOGO.resize((size, size), Image.LANCZOS))
-            continue
-        border = max(1, round(size / 16))
-        inner = size - 2 * border
-        image = Image.new("RGBA", (size, size), INK)
-        if size == 16:
-            for y, row in enumerate(TINY):
-                for x, dot in enumerate(row):
-                    image.putpixel((x + 1, y + 1), PALETTE["#bt.".index(dot)])
-        else:
-            image.paste(plain.crop((4, 1, 60, 57)).resize((inner, inner), Image.LANCZOS), (border, border))
-        for x in (0, size - 1):
-            for y in (0, size - 1):
-                image.putpixel((x, y), (0, 0, 0, 0))
-        images.append(image)
-    images[-1].save(path, append_images=images[:-1], sizes=[i.size for i in images])
-
-def main(path, icon_path):
-    grey = drawing()
-    threshold = np.tile((bayer(4) + .5) / 16, (N // 4, N // 4))
-    levels = np.clip(np.floor(grey * 3 + threshold), 0, 3).astype(int)
-    side = (N + 2 * BORDER) * CELL
-    # Each dot is round, on top of a slightly darker ground.
-    k = 4
-    out = Image.new("RGB", (side * k, side * k), INK)
-    d = ImageDraw.Draw(out)
-    o, c = BORDER * CELL * k, CELL * k
-    d.rectangle([o, o, o + N * c - 1, o + N * c - 1], fill=(226, 205, 165))
-    for row in range(N):
-        for col in range(N):
-            r = c * (.5 if levels[row, col] == 0 else .46)
-            mx, my = o + (col + .5) * c, o + (row + .5) * c
-            if levels[row, col] == 0:
-                d.rectangle([mx - c / 2, my - c / 2, mx + c / 2 - 1, my + c / 2 - 1], fill=INK)
-            else:
-                d.ellipse([mx - r, my - r, mx + r, my + r], fill=PALETTE[levels[row, col]])
-    out = out.resize((side, side), Image.LANCZOS).convert("RGBA")
-    # Stepped corners, as on old icons.
-    for i, cut in enumerate([3, 2, 1]):
-        w, h = cut * CELL, (i + 1) * CELL
-        for left in (0, side - w):
-            for top in (i * CELL, side - h):
-                out.paste((0, 0, 0, 0), (left, top, left + w, top + CELL))
-    global LOGO
-    LOGO = out
-    icon(icon_path)
-    out.quantize(64, method=Image.Quantize.FASTOCTREE).save(path, optimize=True)
-
-main(*sys.argv[1:3])
+import sys
+from PIL import Image,ImageDraw,ImageFilter
+k='#15130f';b='#ead9b5';w='#fff2d3';s='#c6ae86';g='#a4ab78';p='#bc86aa';h='#f6c3ce'
+im=Image.new('RGB',(128,128),b);d=ImageDraw.Draw(im)
+def r(x,y,u,v,c=k):d.rectangle((x,y,u,v),c)
+def l(a,c=k,n=1):d.line(a,c,n)
+def shape(a,c,shade=None,width=2):
+ m=Image.new('L',im.size);ImageDraw.Draw(m).polygon(a,255);im.paste(k,mask=m.filter(ImageFilter.MaxFilter(width*2+1)));im.paste(c,mask=m)
+ if shade:
+  for y in range(128):
+   for x in range(y%2,128,2):
+    if m.getpixel((x,y)) and shade(x,y):d.point((x,y),k)
+def dots(x,y,u,v):
+ for j in range(y,v+1):
+  for i in range(x,u+1):
+   if (i+j)%2==0:d.point((i,j),k)
+r(15,45,119,115);r(10,40,115,111);r(12,42,113,109,w);r(12,53,113,54);r(104,55,104,109);r(12,100,103,100);r(13,101,103,109,b);r(105,55,113,109,b)
+for y in range(43,53,2):r(14,y,111,y)
+r(15,42,25,52,w);r(16,43,24,51);r(17,44,23,50,b);r(17,44,22,44,w);r(17,44,17,49,w)
+dots(105,64,113,90);dots(22,101,94,109);r(105,63,113,63);r(105,91,113,91);r(21,101,21,109);r(95,101,95,109)
+for i in range(4):
+ r(109-i,57+i,109+i,57+i);r(109-i,97-i,109+i,97-i);r(14+i,105-i,14+i,105+i);r(102-i,105-i,102-i,105+i)
+r(105,69,113,79);r(105,70,113,78,w);r(31,101,49,109);r(32,101,48,109,w)
+for i in (0,3,6):l([(106+i,108),(112,102+i)])
+# thistle
+shape([(60,99),(61,77),(64,56),(69,56),(66,80),(65,99)],g,lambda x,y:x>=65)
+leaf=[(61,94),(53,88),(44,89),(47,85),(34,83),(39,80),(28,75),(33,74),(24,64),(39,69),(38,64),(48,73),(49,68),(55,79),(57,76),(62,89)]
+for side in (0,1):
+ def t(a):return [(round(128-x-(62-x)*.20),y-6) if side else (x,y) for x,y in a]
+ shape(t(leaf),g,lambda x,y:y+7*side>0.68*(128-x if side else x)+52)
+ l(t([(31,69),(51,81),(62,92)]),k,2);l(t([(35,70),(51,80)]),w)
+shape([(51,40),(48,32),(42,24),(49,26),(45,17),(54,22),(52,12),(60,19),(61,9),(66,17),(70,7),(72,18),(79,11),(77,23),(86,17),(82,27),(90,25),(80,39),(77,44)],p,lambda x,y:y>33 or x>76)
+for x,y,dx in [(49,23,7),(56,19,4),(63,16,1),(70,15,-2),(76,20,-4),(83,24,-6)]:
+ l([(x,y),(x+dx,y+13)],k,2);l([(x-2,y),(x+dx-2,y+9)],h)
+shape([(49,46),(45,37),(53,40),(52,33),(60,39),(65,32),(70,39),(78,33),(77,40),(85,37),(81,46),(83,46),(78,55),(71,60),(62,61),(54,57),(48,51),(46,46)],g,lambda x,y:(x>70 or y>51) and y>42)
+for x,y in [(54,44),(65,43),(76,44),(60,50),(70,50),(65,56)]:
+ l([(x-4,y-2),(x,y+2),(x+4,y-2)],k,2);l([(x-2,y-3),(x,y-1)],w)
+r(50,100,78,100)
+for x,y,a in [(29,24,6),(100,29,4),(89,56,3),(20,88,3),(39,12,2)]:
+ for i in range(-a,a+1):
+  z=0 if abs(i)>a//2 else a//2-abs(i);r(x-z,y+i,x+z,y+i)
+ r(x-a,y,x+a,y)
+im.resize((1024,1024),0).quantize(16).save(sys.argv[1],optimize=True)

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" width="180" alt="Thistle logo: a thistle in dithered beige dots with a thick black border">
+  <img src="assets/logo.png" width="256" alt="Thistle logo: a pixel art thistle growing out of an old browser window">
 </p>
 
 # Thistle

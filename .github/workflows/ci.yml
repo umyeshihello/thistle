@@ -131,10 +131,10 @@ jobs:
           Add-Type -AssemblyName System.Drawing
           $icon = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/thistle.exe").ToBitmap()
           $icon.Save("$PWD/icon.png")
-          # The border of the logo is almost black.
+          # The background is the color of sand, which the default icon has nothing of.
           $pixel = $icon.GetPixel(16, 0)
-          "Icon: $($icon.Width) * $($icon.Height), border $pixel"
-          if ($pixel.A -ne 255 -or $pixel.R -gt 60) { throw "this is not the icon" }
+          "Icon: $($icon.Width) * $($icon.Height), background $pixel"
+          if ($pixel.A -ne 255 -or $pixel.R -lt 200 -or $pixel.R - $pixel.B -lt 50) { throw "this is not the icon" }
           foreach ($program in "target/release/thistle.exe", "thistle.exe") {
             $process = Start-Process $program "https://example.com" -PassThru
             Start-Sleep 10
