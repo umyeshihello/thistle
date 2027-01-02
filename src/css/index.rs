@@ -37,8 +37,9 @@ impl<'a> Key<'a> {
         }
     }
 
-    /// The rarest thing the last part of a selector asks for.
-    pub fn of(selector: &'a Selector) -> Key<'a> {
+    /// The rarest things that the last part of a selector asks for, of which
+    /// an element needs at least one.
+    pub fn of(selector: &'a Selector) -> Vec<Key<'a>> {
         let rarity = |key: &Key| match key {
             Key::Id(_) => 4,
             Key::Class(_) => 3,
@@ -46,8 +47,14 @@ impl<'a> Key<'a> {
             Key::Tag(_) => 1,
             Key::Any => 0,
         };
-        let last = selector.parts.iter().take_while(|p| !p.is_combinator());
-        last.map(Key::from_part).max_by_key(rarity).unwrap_or(Key::Any)
+        let last = || selector.parts.iter().take_while(|p| !p.is_combinator());
+        let key = last().map(Key::from_part).max_by_key(rarity).unwrap_or(Key::Any);
+        if let Key::Any = key
+            && let Some(list) = last().find_map(|p| if let Part::Is(list) = p { Some(list) } else { None })
+        {
+            return list.iter().flat_map(Key::of).collect();
+        }
+        vec![key]
     }
 }
 
@@ -66,8 +73,10 @@ pub struct Index {
 impl Index {
     /// Expects the selectors with the numbers of their rules.
     pub fn new<'a>(selectors: impl Iterator<Item = (u32, &'a Selector)>) -> Index {
-        let mut entries: Vec<_> = selectors.map(|(number, s)| (Key::of(s).hash(), number)).collect();
+        let mut entries: Vec<_> =
+            selectors.flat_map(|(number, s)| Key::of(s).into_iter().map(move |key| (key.hash(), number))).collect();
         entries.sort_unstable();
+        entries.dedup();
         // About one entry for each start.
         let bits = entries.len().next_power_of_two().ilog2().clamp(1, 20);
         let shift = 32 - bits;
@@ -81,7 +90,8 @@ impl Index {
         Index { entries, starts, shift }
     }
 
-    /// The numbers of the rules filed under a key.
+    /// The numbers of the rules filed under a key. Rules with `:is()` can be
+    /// under several.
     pub fn candidates(&self, key: Key) -> impl Iterator<Item = u32> + '_ {
         let hash = key.hash();
         let bucket = (hash >> self.shift) as usize;
@@ -161,6 +171,14 @@ mod tests {
         assert_eq!(find(Key::Attr("c")), [4]);
         assert_eq!(find(Key::Tag("html")), [5]);
         assert!(find(Key::Id("a")).is_empty());
+
+        // Each of what `:is()` accepts, unless there is something better.
+        let selectors = parse_list(":is(.a, p > b, .a i), :is(.a, *), c:is(.a)").unwrap();
+        let index = Index::new((0..).zip(&selectors));
+        let find = |key| index.candidates(key).collect::<Vec<_>>();
+        assert_eq!(find(Key::Class("a")), [0, 1]);
+        assert_eq!((find(Key::Tag("b")), find(Key::Tag("i")), find(Key::Tag("p"))), (vec![0], vec![0], vec![]));
+        assert_eq!((find(Key::Any), find(Key::Tag("c"))), (vec![1], vec![2]));
         let index = Index::new(std::iter::empty());
         assert_eq!(index.candidates(Key::Any).count() + index.candidates(Key::Tag("b")).count(), 0);
     }

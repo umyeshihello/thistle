@@ -293,13 +293,14 @@ mod tests {
                 }
                 Declaration::Pending { name, .. } | Declaration::Custom { name, .. } => name.to_string(),
             });
-            let key = match Key::of(&rule.selector) {
+            let describe = |key: &Key| match key {
                 Key::Attr(s) => format!("[{s}]"),
                 Key::Id(s) => format!("#{s}"),
                 Key::Class(s) => format!(".{s}"),
                 Key::Tag(s) => s.to_string(),
                 Key::Any => "*".to_string(),
             };
+            let key = Key::of(&rule.selector).iter().map(describe).collect::<Vec<_>>().join(" or ");
             format!("{key}: {}", names.collect::<Vec<_>>().join(" "))
         };
         sheet.rules.iter().map(describe).collect()
